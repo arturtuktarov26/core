@@ -1,0 +1,10 @@
+loguru>=0.7.3
+nats-py>=2.14.0
+num2words>=0.5.14
+numpy<2.0.0
+pydantic>=2.12.5
+pydantic-settings>=2.13.1
+ruaccent>=1.5.8.3
+setuptools
+torch==2.4.0
+torchaudio==2.4.0

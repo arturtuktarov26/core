@@ -1,0 +1,7 @@
+loguru>=0.7.3
+nats-py>=2.14.0
+numpy<2.0.0
+pydantic>=2.12.5
+pydantic-settings>=2.13.1
+setuptools
+sherpa-onnx>=1.12.29

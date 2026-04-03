@@ -1,0 +1,7 @@
+loguru>=0.7.3
+natasha>=1.6.0
+nats-py>=2.14.0
+pydantic>=2.12.5
+pydantic-settings>=2.13.1
+numpy<2.0.0
+setuptools==69.5.1

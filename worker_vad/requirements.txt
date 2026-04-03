@@ -1,0 +1,9 @@
+loguru>=0.7.3
+nats-py>=2.14.0
+numpy<2.0.0
+packaging
+pydantic>=2.12.5
+pydantic-settings>=2.13.1
+setuptools
+torch==2.4.0
+torchaudio==2.4.0
