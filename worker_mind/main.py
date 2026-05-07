@@ -36,11 +36,15 @@ class MindService(BaseMicroservice):
         self.active_subscriptions = {}
         self.turn_timeouts = {}
         self.silence_timeouts = {}
+        self.speech_start_timeouts = {}
 
     async def _cleanup_call(self, call_id: str, reason: str = "unknown"):
         if (
             call_id not in self.dialog_manager.states
             and call_id not in self.active_subscriptions
+            and call_id not in self.turn_timeouts
+            and call_id not in self.silence_timeouts
+            and call_id not in self.speech_start_timeouts
         ):
             return
 
@@ -50,6 +54,8 @@ class MindService(BaseMicroservice):
             self.turn_timeouts.pop(call_id).cancel()
         if call_id in self.silence_timeouts:
             self.silence_timeouts.pop(call_id).cancel()
+        if call_id in self.speech_start_timeouts:
+            self.speech_start_timeouts.pop(call_id).cancel()
         if call_id in self.active_subscriptions:
             sub = self.active_subscriptions.pop(call_id)
             try:
@@ -98,6 +104,18 @@ class MindService(BaseMicroservice):
             self._wait_silence(call_id, settings.mind_silence_timeout)
         )
 
+    def _start_speech_start_timeout(self, call_id: str):
+        if call_id in self.speech_start_timeouts:
+            self.speech_start_timeouts[call_id].cancel()
+
+        vad_hard_limit_seconds = (
+            settings.vad_hard_limit_chunks * settings.stt_chunk / settings.stt_rate
+        )
+        delay = max(vad_hard_limit_seconds + 2.0, 8.0)
+        self.speech_start_timeouts[call_id] = asyncio.create_task(
+            self._wait_stt_after_speech_start(call_id, delay)
+        )
+
     async def _wait_turn(self, call_id: str, delay: float):
         try:
             await asyncio.sleep(delay)
@@ -123,6 +141,39 @@ class MindService(BaseMicroservice):
             logger.exception(
                 f"[{call_id}] Критическая ошибка в фоновой задаче _wait_silence"
             )
+
+    async def _wait_stt_after_speech_start(self, call_id: str, delay: float):
+        try:
+            await asyncio.sleep(delay)
+
+            state = self.dialog_manager.states.get(call_id)
+            if not state or state.step == DialogStep.FINISHED:
+                return
+
+            if state.current_answer:
+                logger.warning(
+                    f"[{call_id}] No STT result after speech start; processing buffered answer."
+                )
+                await self._execute_dialog_step(
+                    call_id, self.dialog_manager.process_complete_answer
+                )
+            else:
+                logger.warning(
+                    f"[{call_id}] No STT result after speech start; asking silence prompt."
+                )
+                await self._execute_dialog_step(
+                    call_id, self.dialog_manager.process_silence
+                )
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception(
+                f"[{call_id}] Critical error in background task _wait_stt_after_speech_start"
+            )
+        finally:
+            task = self.speech_start_timeouts.get(call_id)
+            if task is asyncio.current_task():
+                self.speech_start_timeouts.pop(call_id, None)
 
     async def handle_control(self, msg) -> None:
         try:
@@ -154,11 +205,16 @@ class MindService(BaseMicroservice):
                 )
 
             elif action == ControlAction.USER_SPEECH_START:
+                if call_id in self.silence_timeouts:
+                    self.silence_timeouts.pop(call_id).cancel()
+
                 if call_id in self.turn_timeouts:
                     logger.info(
                         f"[{call_id}] Пользователь начал говорить. Отмена таймера ответа."
                     )
                     self.turn_timeouts.pop(call_id).cancel()
+
+                self._start_speech_start_timeout(call_id)
 
             elif action == ControlAction.STOP_CALL:
                 logger.info(f"[{call_id}] Получена команда завершения звонка.")
@@ -178,6 +234,9 @@ class MindService(BaseMicroservice):
                 return
 
             logger.info(f"[{call_id}] STT: '{text}'")
+
+            if call_id in self.speech_start_timeouts:
+                self.speech_start_timeouts.pop(call_id).cancel()
 
             if call_id in self.silence_timeouts:
                 self.silence_timeouts[call_id].cancel()
@@ -210,7 +269,7 @@ class MindService(BaseMicroservice):
             [
                 result["reply_text"],
                 result["transfer_to_operator"],
-                result["completed_data"],
+                result["completed_dialogue"],
             ]
         ):
             return
@@ -241,13 +300,11 @@ class MindService(BaseMicroservice):
             )
             self._start_silence_timeout(call_id)
 
-        if result["completed_data"]:
-            logger.success(f"[{call_id}] Анкета заполнена: {result['completed_data']}")
+        if result["completed_dialogue"]:
+            logger.success(f"[{call_id}] Диалог завершён:\n{result['completed_dialogue']}")
             await self.nats_client.publish(
                 "incidents.new",
-                json.dumps(
-                    {"call_id": call_id, "data": result["completed_data"]}
-                ).encode("utf-8"),
+                result["completed_dialogue"].encode("utf-8"),
             )
 
             if call_id in self.active_subscriptions:
@@ -259,6 +316,8 @@ class MindService(BaseMicroservice):
 
             if call_id in self.silence_timeouts:
                 self.silence_timeouts.pop(call_id).cancel()
+            if call_id in self.speech_start_timeouts:
+                self.speech_start_timeouts.pop(call_id).cancel()
 
             if result.get("reply_text"):
                 sleep_time = min(len(result["reply_text"]) * 0.08 + 1.0, 5.0)
