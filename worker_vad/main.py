@@ -93,7 +93,7 @@ class VADService(BaseMicroservice):
                 if duration > 0:
                     state = self.vad_module._get_state(call_id)
                     state.ignore_until = (
-                        time.time() + duration + 0.3
+                        time.time() + duration + 1.0
                     )  # на сетевые задержки
                     logger.info(
                         f"[{call_id}] VAD отключен на {round(duration, 2)}с (звучит синтез)"
