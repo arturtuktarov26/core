@@ -24,6 +24,12 @@ class TTSService(BaseMicroservice):
     def on_tts_result(self, audio_bytes: bytes, meta: AudioMetadata) -> None:
         meta.synthesized_at = time.time()
 
+        payload_meta = meta.model_dump_json().encode("utf-8")
+        payload = payload_meta + b"\n" + audio_bytes
+
+        publish_topic = f"{self.nats_publish}.{meta.call_id}"
+        self.publish_sync(publish_topic, payload)
+
         audio_duration = float(meta.extra.get("audio_duration", 0))
         if audio_duration > 0:
             control_msg = ControlMessage(
@@ -33,11 +39,7 @@ class TTSService(BaseMicroservice):
             )
             self.publish_sync(self.nats_control, control_msg.model_dump_json().encode("utf-8"))
 
-        payload_meta = meta.model_dump_json().encode("utf-8")
-        payload = payload_meta + b"\n" + audio_bytes
-
-        publish_topic = f"{self.nats_publish}.{meta.call_id}"
-        self.publish_sync(publish_topic, payload)
+       
 
     async def handle_text_message(self, msg) -> None:
         try:

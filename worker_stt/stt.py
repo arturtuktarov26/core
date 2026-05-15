@@ -84,19 +84,25 @@ class STTModule:
 
             text = s.result.text.strip()
 
+            duration = len(full_speech) / self.sample_rate
+
             if text:
-                duration = len(full_speech) / self.sample_rate
                 logger.info(
                     f"Распознано [{round(duration, 1)}с]: {text} (Инференс: {round(infer_time, 3)}с)"
                 )
-                if self.on_result_callback:
-                    if isinstance(meta, AudioMetadata):
-                        meta.extra["infer_time"] = infer_time
-                    else:
-                        meta["infer_time"] = str(infer_time)
-                    self.on_result_callback(text, meta)
             else:
-                logger.debug("Распознан пустой текст, игнорируем.")
+                logger.info(
+                    f"STT возвращенный пустой текст [{round(duration, 1)}s] (Инференс: {round(infer_time, 3)}s)"
+                )
+
+            if self.on_result_callback:
+                if isinstance(meta, AudioMetadata):
+                    meta.extra["infer_time"] = infer_time
+                    meta.extra["stt_duration"] = duration
+                else:
+                    meta["infer_time"] = str(infer_time)
+                    meta["stt_duration"] = str(duration)
+                self.on_result_callback(text, meta)
 
             self.audio_queue.task_done()
 

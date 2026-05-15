@@ -42,20 +42,20 @@ class Settings(BaseSettings):
     accent_model_dir: Path = BASE_DIR / "data/models/tts/accents"
 
     # VAD
-    vad_threshold: float = 0.5
+    vad_threshold: float = 0.6
     vad_model_dir: Path = BASE_DIR / "data/models/vad"
     vad_repo: str = "snakers4/silero-vad"
     vad_model_name: str = "silero_vad"
 
     # Calls / Mind
     calls_nats_control: str = "calls.control"
-    mind_silence_timeout: float = 14.0
+    mind_silence_timeout: float = 10.0
     vad_nats_publish: str = "stt.audio"
     vad_nats_queue: str = "vad.workers"
 
     @property
     def vad_min_silence_chunks(self) -> int:
-        return int(0.6 * self.stt_rate / self.stt_chunk)
+        return int(0.8 * self.stt_rate / self.stt_chunk)
 
     @property
     def vad_micro_pause_chunks(self) -> int:

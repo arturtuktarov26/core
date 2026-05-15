@@ -29,6 +29,17 @@ class DialogResult(BaseModel):
     completed_dialogue: Optional[str] = None
 
 
+def clean_corrected_address(text: str) -> str:
+    cleaned = re.sub(
+        r"\b(?:не\s+правильно|нет|неверно|не|другой)\b[\s,.:;!?-]*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.:;!?-")
+    return cleaned or "не распознано"
+
+
 class CallState(BaseModel):
     call_id: str
     step: DialogStep = DialogStep.GREETING
@@ -179,7 +190,7 @@ class DialogManager:
             state.step = DialogStep.NAME
             return self._result(state, full_answer=text, reply_text=NAME_PROMPT_PHRASE)
 
-        corrected_address = text.replace("нет", "").strip() or "не распознано"
+        corrected_address = clean_corrected_address(text)
         state.step = DialogStep.NAME
         return self._result(
             state,

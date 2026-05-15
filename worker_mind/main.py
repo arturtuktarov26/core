@@ -230,19 +230,26 @@ class MindService(BaseMicroservice):
             call_id = stt_result.call_id
             text = stt_result.text.strip()
 
-            if not text:
-                return
-
-            logger.info(f"[{call_id}] STT: '{text}'")
-
             if call_id in self.speech_start_timeouts:
                 self.speech_start_timeouts.pop(call_id).cancel()
 
             if call_id in self.silence_timeouts:
-                self.silence_timeouts[call_id].cancel()
+                self.silence_timeouts.pop(call_id).cancel()
 
             state_obj = self.dialog_manager.get_state(call_id)
             if state_obj.step == DialogStep.FINISHED:
+                return
+
+            if not text:
+                logger.info(f"[{call_id}] STT вернул пустой текст.")
+                if state_obj.current_answer:
+                    if call_id in self.silence_timeouts:
+                        self.silence_timeouts.pop(call_id).cancel()
+                    await self._execute_dialog_step(
+                        call_id, self.dialog_manager.process_complete_answer
+                    )
+                else:
+                    self._start_silence_timeout(call_id)
                 return
 
             self.dialog_manager.append_text(call_id, text)
