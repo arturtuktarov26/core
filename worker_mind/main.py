@@ -10,6 +10,7 @@ from shared.settings import settings
 from shared.schemas import (
     ControlAction,
     ControlMessage,
+    IncidentAnalysisRequest,
     STTResult,
     TTSRequest,
     DialogStep,
@@ -309,9 +310,13 @@ class MindService(BaseMicroservice):
 
         if result["completed_dialogue"]:
             logger.success(f"[{call_id}] Диалог завершён:\n{result['completed_dialogue']}")
+            analysis_request = IncidentAnalysisRequest(
+                call_id=call_id,
+                completed_dialogue=result["completed_dialogue"],
+            )
             await self.nats_client.publish(
                 "incidents.new",
-                result["completed_dialogue"].encode("utf-8"),
+                analysis_request.model_dump_json().encode("utf-8"),
             )
 
             if call_id in self.active_subscriptions:

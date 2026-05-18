@@ -54,3 +54,7 @@ class STTResult(BaseMessage):
 class TTSRequest(BaseMessage):
     text: str
     action: ControlAction = ControlAction.PLAY_TTS
+
+
+class IncidentAnalysisRequest(BaseMessage):
+    completed_dialogue: str
