@@ -11,6 +11,7 @@ NAME_ADDRESS_CONFIRMED_PHRASE = (
 )
 ADD_INFO_PHRASE = "Есть ли какая-то дополнительная информация?"
 FINISHED_PHRASE = "Информация принята и передана службам реагирования. Ожидайте."
+TRANSFER_TO_OPERATOR_PHRASE = "Выполняется перевод на оператора. Ожидайте"
 
 SILENCE_REPLY_MAP = {
     DialogStep.GREETING: "Я вас не расслышала. Есть ли угроза жизни?",

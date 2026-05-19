@@ -18,6 +18,7 @@ from worker_mind.consts import (
     NAME_PROMPT_PHRASE,
     OPERATOR_WORDS,
     SILENCE_REPLY_MAP,
+    TRANSFER_TO_OPERATOR_PHRASE,
     WHAT_HAPPENED_PHRASE,
 )
 
@@ -79,6 +80,9 @@ class DialogManager:
         transfer_to_operator: bool = False,
         completed_dialogue: Optional[str] = None,
     ) -> DialogResult:
+        if transfer_to_operator and reply_text is None:
+            reply_text = TRANSFER_TO_OPERATOR_PHRASE
+
         if state and reply_text:
             state.add_dialog_message("Оператор 112", reply_text)
 

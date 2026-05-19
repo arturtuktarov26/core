@@ -286,6 +286,16 @@ class MindService(BaseMicroservice):
             logger.success(f"[{call_id}] Ответ: '{result['full_answer']}'")
 
         if result["transfer_to_operator"]:
+            if result["reply_text"]:
+                logger.info(f"[{call_id}] Бот: {result['reply_text']}")
+                tts_req = TTSRequest(call_id=call_id, text=result["reply_text"])
+                await self.nats_client.publish(
+                    self.nats_tts,
+                    tts_req.model_dump_json().encode("utf-8"),
+                )
+                sleep_time = min(len(result["reply_text"]) * 0.08 + 1.0, 5.0)
+                await asyncio.sleep(sleep_time)
+
             logger.warning(
                 f"[{call_id}] Угроза жизни/Запрос оператора! Выполняю перевод..."
             )
