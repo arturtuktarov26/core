@@ -8,6 +8,7 @@ from shared.schemas import DialogStep
 from worker_mind.consts import (
     ADD_INFO_PHRASE,
     ADDRESS_CONFIRM_PHRASE,
+    ADDRESS_LANDMARK_PHRASE,
     ADDRESS_PHRASE,
     CRITICAL_WORDS,
     FINISHED_PHRASE,
@@ -19,6 +20,7 @@ from worker_mind.consts import (
     OPERATOR_WORDS,
     SILENCE_REPLY_MAP,
     TRANSFER_TO_OPERATOR_PHRASE,
+    UNKNOWN_ADDRESS_PHRASES,
     WHAT_HAPPENED_PHRASE,
 )
 
@@ -44,6 +46,7 @@ def clean_corrected_address(text: str) -> str:
 class CallState(BaseModel):
     call_id: str
     step: DialogStep = DialogStep.GREETING
+    address_landmark_requested: bool = False
     current_answer: List[str] = Field(default_factory=list)
     dialog_history: List[Dict[str, str]] = Field(default_factory=list)
     last_active: float = Field(default_factory=time.time)
@@ -121,10 +124,14 @@ class DialogManager:
             return DialogResult(full_answer="").model_dump()
 
         state.last_active = time.time()
+        reply_text = SILENCE_REPLY_MAP.get(state.step, "Повторите, пожалуйста.")
+        if state.step == DialogStep.ADDRESS and state.address_landmark_requested:
+            reply_text = ADDRESS_LANDMARK_PHRASE
+
         return self._result(
             state,
             full_answer="",
-            reply_text=SILENCE_REPLY_MAP.get(state.step, "Повторите, пожалуйста."),
+            reply_text=reply_text,
         ).model_dump()
 
     def process_complete_answer(self, call_id: str) -> dict:
@@ -157,6 +164,9 @@ class DialogManager:
         words = set(re.findall(r"[а-яё]+", text_lower))
         return len(words) <= 4 and bool(words & IS_CONFIRMATION_WORDS)
 
+    def _is_unknown_address(self, text_lower: str) -> bool:
+        return any(phrase in text_lower for phrase in UNKNOWN_ADDRESS_PHRASES)
+
     def _handle_greeting(
         self, state: CallState, text: str, text_lower: str
     ) -> DialogResult:
@@ -171,6 +181,7 @@ class DialogManager:
         self, state: CallState, text: str, text_lower: str
     ) -> DialogResult:
         state.step = DialogStep.ADDRESS
+        state.address_landmark_requested = False
         return self._result(
             state,
             full_answer=text,
@@ -180,7 +191,16 @@ class DialogManager:
     def _handle_address(
         self, state: CallState, text: str, text_lower: str
     ) -> DialogResult:
+        if self._is_unknown_address(text_lower) and not state.address_landmark_requested:
+            state.address_landmark_requested = True
+            return self._result(
+                state,
+                full_answer=text,
+                reply_text=ADDRESS_LANDMARK_PHRASE,
+            )
+
         state.step = DialogStep.CONFIRM_ADDRESS
+        state.address_landmark_requested = False
         return self._result(
             state,
             full_answer=text,
