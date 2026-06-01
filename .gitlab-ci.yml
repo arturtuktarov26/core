@@ -96,6 +96,8 @@ cleanup_mind:
     - build_mind
     - job: release_mind
       optional: true
+    - job: fail_job
+      optional: true
 
 cleanup_stt:
   stage: cleanup
@@ -104,6 +106,8 @@ cleanup_stt:
   needs:
     - build_stt
     - job: release_stt
+      optional: true
+    - job: fail_job
       optional: true
 
 cleanup_tts:
@@ -114,6 +118,8 @@ cleanup_tts:
     - build_tts
     - job: release_tts
       optional: true
+    - job: fail_job
+      optional: true
 
 cleanup_vad:
   stage: cleanup
@@ -122,4 +128,6 @@ cleanup_vad:
   needs:
     - build_vad
     - job: release_vad
+      optional: true
+    - job: fail_job
       optional: true
