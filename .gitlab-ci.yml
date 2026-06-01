@@ -17,36 +17,24 @@ build_mind:
   stage: build
   script:
     - docker build -f worker_mind/Dockerfile -t "$CI_REGISTRY_IMAGE/mind:$CI_COMMIT_REF_NAME" .
-  rules:
-    - changes:
-        - worker_mind/**/*
   retry: 2
 
 build_stt:
   stage: build
   script:
     - docker build -f worker_stt/Dockerfile -t "$CI_REGISTRY_IMAGE/stt:$CI_COMMIT_REF_NAME" .
-  rules:
-    - changes:
-        - worker_stt/**/*
   retry: 2
 
 build_tts:
   stage: build
   script:
     - docker build -f worker_tts/Dockerfile -t "$CI_REGISTRY_IMAGE/tts:$CI_COMMIT_REF_NAME" .
-  rules:
-    - changes:
-        - worker_tts/**/*
   retry: 2
 
 build_vad:
   stage: build
   script:
     - docker build -f worker_vad/Dockerfile -t "$CI_REGISTRY_IMAGE/vad:$CI_COMMIT_REF_NAME" .
-  rules:
-    - changes:
-        - worker_vad/**/*
   retry: 2
 
 release_mind:
