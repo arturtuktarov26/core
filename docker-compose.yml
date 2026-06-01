@@ -1,15 +1,30 @@
 services:
+  nats:
+    image: nats:latest
+    ports:
+      - "4222:4222" # Client port
+      - "8222:8222" # Web UI port
+    command: ["-js", "-m", "8222"] # Enable JetStream and Web UI
+    networks:
+      - bots-net
+
   vad:
     build:
       context: .
       dockerfile: worker_vad/Dockerfile
     env_file:
       - .env
+    environment:
+      - NATS_URL=nats://nats:4222
     volumes:
       - ./data/models/vad:/app/data/models/vad
       - ./data/logs:/app/data/logs
+    depends_on:
+      - nats
     deploy:
       replicas: 1
+    networks:
+      - bots-net
 
   stt:
     build:
@@ -17,11 +32,17 @@ services:
       dockerfile: worker_stt/Dockerfile
     env_file:
       - .env
+    environment:
+      - NATS_URL=nats://nats:4222
     volumes:
       - ./data/models/stt:/app/data/models/stt
       - ./data/logs:/app/data/logs
+    depends_on:
+      - nats
     deploy:
       replicas: 1
+    networks:
+      - bots-net
 
   mind:
     build:
@@ -29,10 +50,16 @@ services:
       dockerfile: worker_mind/Dockerfile
     env_file:
       - .env
+    environment:
+      - NATS_URL=nats://nats:4222
     volumes:
       - ./data/logs:/app/data/logs
+    depends_on:
+      - nats
     deploy:
       replicas: 1
+    networks:
+      - bots-net
 
   tts:
     build:
@@ -40,8 +67,18 @@ services:
       dockerfile: worker_tts/Dockerfile
     env_file:
       - .env
+    environment:
+      - NATS_URL=nats://nats:4222
     volumes:
       - ./data/models/tts:/app/data/models/tts
       - ./data/logs:/app/data/logs
+    depends_on:
+      - nats
     deploy:
       replicas: 1
+    networks:
+      - bots-net
+
+networks:
+  bots-net:
+    driver: bridge
