@@ -97,34 +97,38 @@ cleanup_mind:
   stage: cleanup
   script:
     - docker rmi "$CI_REGISTRY_IMAGE/mind:$CI_COMMIT_REF_NAME" || true
-  dependencies:
+  needs:
     - build_mind
-    - release_mind
+    - job: release_mind
+      optional: true
   when: always
 
 cleanup_stt:
   stage: cleanup
   script:
     - docker rmi "$CI_REGISTRY_IMAGE/stt:$CI_COMMIT_REF_NAME" || true
-  dependencies:
+  needs:
     - build_stt
-    - release_stt
+    - job: release_stt
+      optional: true
   when: always
 
 cleanup_tts:
   stage: cleanup
   script:
     - docker rmi "$CI_REGISTRY_IMAGE/tts:$CI_COMMIT_REF_NAME" || true
-  dependencies:
+  needs:
     - build_tts
-    - release_tts
+    - job: release_tts
+      optional: true
   when: always
 
 cleanup_vad:
   stage: cleanup
   script:
     - docker rmi "$CI_REGISTRY_IMAGE/vad:$CI_COMMIT_REF_NAME" || true
-  dependencies:
+  needs:
     - build_vad
-    - release_vad
+    - job: release_vad
+      optional: true
   when: always
