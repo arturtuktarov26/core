@@ -1,0 +1,130 @@
+variables:
+  DOCKER_IMAGE: "registry.gitlab2.mob112.ru/docker:27-cli"
+  DOCKER_BUILDKIT: "1"
+  BUILDKIT_PROGRESS: "plain"
+
+.registry:
+  image: $DOCKER_IMAGE
+  before_script:
+    - docker login -u "$REGISTRY_USER" -p "$REGISTRY_PASSWORD" "$REGISTRY_URL"
+
+stages:
+  - build
+  - release
+  - cleanup
+
+build_mind:
+  stage: build
+  script:
+    - docker build -f worker_mind/Dockerfile -t "$CI_REGISTRY_IMAGE/mind:$CI_COMMIT_REF_NAME" .
+  rules:
+    - changes:
+        - worker_mind/
+  retry: 2
+
+build_stt:
+  stage: build
+  script:
+    - docker build -f worker_stt/Dockerfile -t "$CI_REGISTRY_IMAGE/stt:$CI_COMMIT_REF_NAME" .
+  rules:
+    - changes:
+        - worker_stt/
+  retry: 2
+
+build_tts:
+  stage: build
+  script:
+    - docker build -f worker_tts/Dockerfile -t "$CI_REGISTRY_IMAGE/tts:$CI_COMMIT_REF_NAME" .
+  rules:
+    - changes:
+        - worker_tts/
+  retry: 2
+
+build_vad:
+  stage: build
+  script:
+    - docker build -f worker_vad/Dockerfile -t "$CI_REGISTRY_IMAGE/vad:$CI_COMMIT_REF_NAME" .
+  rules:
+    - changes:
+        - worker_vad/
+  retry: 2
+
+release_mind:
+  extends:
+    - .registry
+  stage: release
+  script:
+    - docker push $CI_REGISTRY_IMAGE/mind:$CI_COMMIT_BRANCH
+  dependencies:
+    - build_mind
+  rules:
+    - if: $CI_COMMIT_BRANCH == "master"
+
+release_stt:
+  extends:
+    - .registry
+  stage: release
+  script:
+    - docker push $CI_REGISTRY_IMAGE/stt:$CI_COMMIT_BRANCH
+  dependencies:
+    - build_stt
+  rules:
+    - if: $CI_COMMIT_BRANCH == "master"
+
+release_tts:
+  extends:
+    - .registry
+  stage: release
+  script:
+    - docker push $CI_REGISTRY_IMAGE/tts:$CI_COMMIT_BRANCH
+  dependencies:
+    - build_tts
+  rules:
+    - if: $CI_COMMIT_BRANCH == "master"
+
+release_vad:
+  extends:
+    - .registry
+  stage: release
+  script:
+    - docker push $CI_REGISTRY_IMAGE/vad:$CI_COMMIT_BRANCH
+  dependencies:
+    - build_vad
+  rules:
+    - if: $CI_COMMIT_BRANCH == "master"
+
+cleanup_mind:
+  stage: cleanup
+  script:
+    - docker rmi "$CI_REGISTRY_IMAGE/mind:$CI_COMMIT_REF_NAME" || true
+  dependencies:
+    - build_mind
+    - release_mind
+  when: always
+
+cleanup_stt:
+  stage: cleanup
+  script:
+    - docker rmi "$CI_REGISTRY_IMAGE/stt:$CI_COMMIT_REF_NAME" || true
+  dependencies:
+    - build_stt
+    - release_stt
+  when: always
+
+cleanup_tts:
+  stage: cleanup
+  script:
+    - docker rmi "$CI_REGISTRY_IMAGE/tts:$CI_COMMIT_REF_NAME" || true
+  dependencies:
+    - build_tts
+    - release_tts
+  when: always
+
+cleanup_vad:
+  stage: cleanup
+  script:
+    - docker rmi "$CI_REGISTRY_IMAGE/vad:$CI_COMMIT_REF_NAME" || true
+  dependencies:
+    - build_vad
+    - release_vad
+  when: always

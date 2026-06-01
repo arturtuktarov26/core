@@ -1,3 +1,4 @@
+transformers==4.41.2
 loguru>=0.7.3
 nats-py>=2.14.0
 num2words>=0.5.14
