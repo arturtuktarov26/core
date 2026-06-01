@@ -10,6 +10,7 @@ variables:
 
 stages:
   - build
+  - test
   - release
   - cleanup
 
@@ -36,6 +37,12 @@ build_vad:
   script:
     - docker build -f worker_vad/Dockerfile -t "$CI_REGISTRY_IMAGE/vad:$CI_COMMIT_REF_NAME" .
   retry: 2
+
+fail_job:
+  stage: test
+  script:
+    - echo "This job will fail"
+    - exit 1
 
 release_mind:
   extends:
