@@ -89,7 +89,7 @@ cleanup_mind:
     - build_mind
     - job: release_mind
       optional: true
-    when: always
+  when: always
 
 cleanup_stt:
   stage: cleanup
