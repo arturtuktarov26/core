@@ -104,7 +104,7 @@ class VADService(BaseMicroservice):
 
     async def handle_audio_message(self, msg) -> None:
         try:
-            split_data = msg.data.split(b"\n", 1)
+            split_data = msg.data.split(b"\n--META--\n", 1)
 
             topic_parts = msg.subject.split(".")
             call_id = topic_parts[-1] if len(topic_parts) >= 3 else "default"
