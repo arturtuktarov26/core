@@ -1,6 +1,10 @@
 import asyncio
 import json
+import sqlite3
 import time
+from dataclasses import dataclass
+from typing import Optional
+from uuid import uuid4
 
 from loguru import logger
 
@@ -8,19 +12,31 @@ from shared.base_service import BaseMicroservice
 from shared.logger import setup_logger
 from shared.settings import settings
 from shared.schemas import (
+    CallAudioOptions,
     ControlAction,
     ControlMessage,
+    DialogueOutcome,
+    EdsDialogueFinished,
     IncidentAnalysisRequest,
     STTResult,
     TTSRequest,
     DialogStep,
 )
 from worker_mind.state_machine import DialogManager
+from worker_mind.storage import DialogueStore
+from nats.js.errors import NotFoundError
 from worker_mind.consts import (
     TURN_DELAY_LONG,
     TURN_DELAY_MEDIUM,
     TURN_DELAY_SHORT,
 )
+
+
+@dataclass
+class PendingPlayback:
+    playback_id: str
+    outcome: Optional[DialogueOutcome]
+    started: bool = False
 
 
 class MindService(BaseMicroservice):
@@ -33,11 +49,74 @@ class MindService(BaseMicroservice):
 
         self.dialog_manager = DialogManager()
         self._watchdog_task = None
+        self._outbox_task = None
+        self._outbox_ready = asyncio.Event()
+        self.store = DialogueStore(settings.eds_dialogue_db)
 
         self.active_subscriptions = {}
         self.turn_timeouts = {}
         self.silence_timeouts = {}
         self.speech_start_timeouts = {}
+        self.call_audio_options: dict[str, CallAudioOptions] = {}
+        self.pending_playbacks: dict[str, PendingPlayback] = {}
+        self.playback_timeouts: dict[str, asyncio.Task] = {}
+
+    @staticmethod
+    def _cancel_timeout(timeouts, call_id):
+        task = timeouts.pop(call_id, None)
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+
+    def _save_dialogue(self, call_id: str, outcome: DialogueOutcome) -> None:
+        state = self.dialog_manager.states.get(call_id)
+        if state is None or state.step == DialogStep.FINISHED:
+            return
+        event = state.finish(outcome)
+        self.store.save(event)
+        state.step = DialogStep.FINISHED
+        self._outbox_ready.set()
+
+    async def _publish_dialogues(self) -> None:
+        jetstream = self.nats_client.nc.jetstream()
+        stream_ready = False
+        while True:
+            try:
+                self._outbox_ready.clear()
+                if not stream_ready:
+                    try:
+                        await jetstream.stream_info(settings.eds_dialogue_stream)
+                    except NotFoundError:
+                        await jetstream.add_stream(
+                            name=settings.eds_dialogue_stream,
+                            subjects=[settings.eds_dialogue_subject],
+                        )
+                    stream_ready = True
+
+                pending = self.store.pending()
+                for event_id, payload in pending:
+                    event = EdsDialogueFinished.model_validate_json(payload)
+                    dialogue = "\n".join(
+                        f"{'Оператор' if message.role == 'assistant' else 'Заявитель'}: {message.text}"
+                        for message in event.messages
+                    )
+                    request = IncidentAnalysisRequest(
+                        call_id=event.call_id,
+                        completed_dialogue=dialogue,
+                    )
+                    await jetstream.publish(
+                        settings.eds_dialogue_subject,
+                        request.model_dump_json().encode("utf-8"),
+                        stream=settings.eds_dialogue_stream,
+                        headers={"Nats-Msg-Id": event_id},
+                    )
+                    self.store.mark_sent(event_id)
+                if pending:
+                    continue
+                await self._outbox_ready.wait()
+            except Exception as error:
+                stream_ready = False
+                logger.warning("Ошибка отправки диалогов ЕДС: {}", type(error).__name__)
+                await asyncio.sleep(2)
 
     async def _cleanup_call(self, call_id: str, reason: str = "unknown"):
         if (
@@ -51,19 +130,21 @@ class MindService(BaseMicroservice):
 
         logger.info(f"[{call_id}] Очистка ресурсов. Причина: {reason}")
 
+        self.call_audio_options.pop(call_id, None)
+        self._pop_playback(call_id)
         if call_id in self.turn_timeouts:
-            self.turn_timeouts.pop(call_id).cancel()
+            self._cancel_timeout(self.turn_timeouts, call_id)
         if call_id in self.silence_timeouts:
-            self.silence_timeouts.pop(call_id).cancel()
+            self._cancel_timeout(self.silence_timeouts, call_id)
         if call_id in self.speech_start_timeouts:
-            self.speech_start_timeouts.pop(call_id).cancel()
+            self._cancel_timeout(self.speech_start_timeouts, call_id)
         if call_id in self.active_subscriptions:
             sub = self.active_subscriptions.pop(call_id)
             try:
                 await sub.unsubscribe()
             except Exception as e:
                 logger.warning(f"[{call_id}] Ошибка отписки от NATS: {e}")
-        self.dialog_manager.remove_state(call_id)
+        self.dialog_manager.states.pop(call_id, None)
 
     async def _watchdog_loop(self):
         try:
@@ -73,20 +154,15 @@ class MindService(BaseMicroservice):
                 stale_calls = []
 
                 for call_id, state in self.dialog_manager.states.items():
-                    if now - state.last_active > 180:
+                    if state.step != DialogStep.FINISHED and now - state.last_active > 180:
                         stale_calls.append(call_id)
 
                 for call_id in stale_calls:
                     logger.error(
                         f"[{call_id}] Обнаружен зомби-звонок (нет связи > 3 мин). Принудительное удаление!"
                     )
-                    msg = ControlMessage(
-                        action=ControlAction.DISCONNECT, call_id=call_id
-                    )
-                    await self.nats_client.publish(
-                        self.nats_calls,
-                        msg.model_dump_json().encode("utf-8"),
-                    )
+                    self._save_dialogue(call_id, DialogueOutcome.TIMEOUT)
+                    await self._send_control(call_id, ControlAction.TRANSFER_TO_OPERATOR)
                     await self._cleanup_call(call_id, reason="watchdog_timeout")
         except asyncio.CancelledError as e:
             logger.info(f"Watchdog остановлен: {e}")
@@ -129,6 +205,9 @@ class MindService(BaseMicroservice):
             logger.exception(
                 f"[{call_id}] Критическая ошибка в фоновой задаче _wait_turn"
             )
+        finally:
+            if self.turn_timeouts.get(call_id) is asyncio.current_task():
+                self.turn_timeouts.pop(call_id, None)
 
     async def _wait_silence(self, call_id: str, delay: float):
         try:
@@ -142,6 +221,9 @@ class MindService(BaseMicroservice):
             logger.exception(
                 f"[{call_id}] Критическая ошибка в фоновой задаче _wait_silence"
             )
+        finally:
+            if self.silence_timeouts.get(call_id) is asyncio.current_task():
+                self.silence_timeouts.pop(call_id, None)
 
     async def _wait_stt_after_speech_start(self, call_id: str, delay: float):
         try:
@@ -158,7 +240,7 @@ class MindService(BaseMicroservice):
                 await self._execute_dialog_step(
                     call_id, self.dialog_manager.process_complete_answer
                 )
-            else:
+            elif call_id not in self.pending_playbacks:
                 logger.warning(
                     f"[{call_id}] No STT result after speech start; asking silence prompt."
                 )
@@ -176,6 +258,72 @@ class MindService(BaseMicroservice):
             if task is asyncio.current_task():
                 self.speech_start_timeouts.pop(call_id, None)
 
+    def _pop_playback(self, call_id: str) -> Optional[PendingPlayback]:
+        self._cancel_timeout(self.playback_timeouts, call_id)
+        return self.pending_playbacks.pop(call_id, None)
+
+    async def _stop_playback(self, call_id: str) -> None:
+        playback = self._pop_playback(call_id)
+        if playback:
+            await self._send_control(call_id, ControlAction.STOP_PLAYBACK, playback.playback_id)
+
+    def _start_playback_timeout(self, call_id: str, playback_id: str, delay: float) -> None:
+        self._cancel_timeout(self.playback_timeouts, call_id)
+        self.playback_timeouts[call_id] = asyncio.create_task(
+            self._wait_playback(call_id, playback_id, delay)
+        )
+
+    async def _wait_playback(self, call_id: str, playback_id: str, delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+            await self._handle_playback_event(
+                ControlMessage(
+                    action=ControlAction.PLAYBACK_FAILED,
+                    call_id=call_id,
+                    playback_id=playback_id,
+                )
+            )
+        except Exception:
+            logger.exception("[{}] Ошибка обработки тайм-аута проигрывания", call_id)
+
+    async def _handle_playback_event(self, control: ControlMessage) -> None:
+        call_id = control.call_id
+        playback = self.pending_playbacks.get(call_id)
+        if playback is None or playback.playback_id != control.playback_id:
+            return
+
+        if control.action == ControlAction.PLAYBACK_STARTED:
+            if not playback.started:
+                playback.started = True
+                self._start_playback_timeout(
+                    call_id, playback.playback_id, settings.mind_playback_finish_timeout
+                )
+            return
+
+        if control.action == ControlAction.PLAYBACK_FAILED:
+            self._pop_playback(call_id)
+            logger.warning("[{}] Ошибка проигрывания {}", call_id, playback.playback_id)
+            try:
+                self._save_dialogue(call_id, DialogueOutcome.TRANSFERRED)
+            except sqlite3.Error:
+                logger.exception("[{}] Не удалось сохранить диалог ЕДС", call_id)
+            try:
+                await self._send_control(call_id, ControlAction.STOP_PLAYBACK, playback.playback_id)
+            except Exception:
+                logger.exception("[{}] Не удалось отправить команду остановки аудио", call_id)
+            try:
+                if call_id in self.dialog_manager.states:
+                    await self._send_control(call_id, ControlAction.TRANSFER_TO_OPERATOR)
+            finally:
+                await self._cleanup_call(call_id, reason="playback_failed")
+            return
+
+        self._pop_playback(call_id)
+        if playback.outcome:
+            await self._finish_call(call_id, playback.outcome)
+        elif call_id not in self.speech_start_timeouts and call_id not in self.turn_timeouts:
+            self._start_silence_timeout(call_id)
+
     async def handle_control(self, msg) -> None:
         try:
             payload_dict = json.loads(msg.data.decode("utf-8"))
@@ -190,6 +338,7 @@ class MindService(BaseMicroservice):
                     )
                     return
 
+                options = CallAudioOptions(**control.extra)
                 personal_topic = f"{self.nats_results}.{call_id}"
                 logger.info(
                     f"[{call_id}] Новый звонок. Прослушка STT: '{personal_topic}'"
@@ -199,26 +348,44 @@ class MindService(BaseMicroservice):
                     subject=personal_topic, callback=self.handle_stt_result
                 )
                 self.active_subscriptions[call_id] = sub
+                self.call_audio_options[call_id] = options
 
-                self.dialog_manager.get_state(call_id)
                 await self._execute_dialog_step(
                     call_id, self.dialog_manager.process_start
                 )
 
             elif action == ControlAction.USER_SPEECH_START:
+                state = self.dialog_manager.states.get(call_id)
+                if state is None or state.step == DialogStep.FINISHED:
+                    return
+                playback = self.pending_playbacks.get(call_id)
+                if playback and control.playback_id and control.playback_id != playback.playback_id:
+                    return
+                state.last_active = time.time()
                 if call_id in self.silence_timeouts:
-                    self.silence_timeouts.pop(call_id).cancel()
+                    self._cancel_timeout(self.silence_timeouts, call_id)
 
                 if call_id in self.turn_timeouts:
                     logger.info(
                         f"[{call_id}] Пользователь начал говорить. Отмена таймера ответа."
                     )
-                    self.turn_timeouts.pop(call_id).cancel()
+                    self._cancel_timeout(self.turn_timeouts, call_id)
 
                 self._start_speech_start_timeout(call_id)
+                options = self.call_audio_options.get(call_id)
+                if options and options.barge_in:
+                    await self._stop_playback(call_id)
+
+            elif action in (
+                ControlAction.PLAYBACK_STARTED,
+                ControlAction.PLAYBACK_FINISHED,
+                ControlAction.PLAYBACK_FAILED,
+            ):
+                await self._handle_playback_event(control)
 
             elif action == ControlAction.STOP_CALL:
                 logger.info(f"[{call_id}] Получена команда завершения звонка.")
+                self._save_dialogue(call_id, DialogueOutcome.CALLER_HANGUP)
                 await self._cleanup_call(call_id, reason="client_hangup")
 
         except Exception:
@@ -232,28 +399,29 @@ class MindService(BaseMicroservice):
             text = stt_result.text.strip()
 
             if call_id in self.speech_start_timeouts:
-                self.speech_start_timeouts.pop(call_id).cancel()
+                self._cancel_timeout(self.speech_start_timeouts, call_id)
 
             if call_id in self.silence_timeouts:
-                self.silence_timeouts.pop(call_id).cancel()
+                self._cancel_timeout(self.silence_timeouts, call_id)
 
-            state_obj = self.dialog_manager.get_state(call_id)
-            if state_obj.step == DialogStep.FINISHED:
+            state_obj = self.dialog_manager.states.get(call_id)
+            if state_obj is None or state_obj.step == DialogStep.FINISHED:
                 return
 
             if not text:
                 logger.info(f"[{call_id}] STT вернул пустой текст.")
                 if state_obj.current_answer:
                     if call_id in self.silence_timeouts:
-                        self.silence_timeouts.pop(call_id).cancel()
+                        self._cancel_timeout(self.silence_timeouts, call_id)
                     await self._execute_dialog_step(
                         call_id, self.dialog_manager.process_complete_answer
                     )
-                else:
+                elif call_id not in self.pending_playbacks:
                     self._start_silence_timeout(call_id)
                 return
 
-            self.dialog_manager.append_text(call_id, text)
+            state_obj.current_answer.append(text)
+            state_obj.last_active = time.time()
 
             if state_obj.step in [
                 DialogStep.ADDRESS,
@@ -261,7 +429,7 @@ class MindService(BaseMicroservice):
                 DialogStep.CONFIRM_ADDRESS,
             ]:
                 turn_delay = TURN_DELAY_LONG
-            elif state_obj.step in [DialogStep.WHAT_HAPPENED, DialogStep.ADD_INFO]:
+            elif state_obj.step == DialogStep.WHAT_HAPPENED:
                 turn_delay = TURN_DELAY_MEDIUM
             else:
                 turn_delay = TURN_DELAY_SHORT
@@ -270,92 +438,90 @@ class MindService(BaseMicroservice):
         except Exception:
             logger.exception("Ошибка при обработке результата STT")
 
-    async def _execute_dialog_step(self, call_id: str, processor_func):
-        result = processor_func(call_id)
+    async def _send_control(
+        self, call_id: str, action: ControlAction, playback_id: Optional[str] = None
+    ) -> None:
+        message = ControlMessage(action=action, call_id=call_id, playback_id=playback_id)
+        await self.nats_client.publish(self.nats_calls, message.model_dump_json().encode())
 
-        if not any(
-            [
-                result["reply_text"],
-                result["transfer_to_operator"],
-                result["completed_dialogue"],
-            ]
+    async def _finish_call(self, call_id: str, outcome: DialogueOutcome) -> None:
+        if call_id not in self.dialog_manager.states:
+            return
+        action = (
+            ControlAction.DISCONNECT
+            if outcome == DialogueOutcome.COMPLETED
+            else ControlAction.TRANSFER_TO_OPERATOR
+        )
+        try:
+            await self._send_control(call_id, action)
+        finally:
+            await self._cleanup_call(call_id, reason=outcome.value)
+
+    async def _request_playback(
+        self, call_id: str, text: str, outcome: Optional[DialogueOutcome]
+    ) -> None:
+        self._cancel_timeout(self.turn_timeouts, call_id)
+        self._cancel_timeout(self.silence_timeouts, call_id)
+        try:
+            await self._stop_playback(call_id)
+        except Exception:
+            logger.exception("[{}] Не удалось отправить команду остановки аудио", call_id)
+        if call_id not in self.dialog_manager.states:
+            return
+
+        playback_id = uuid4().hex
+        self.pending_playbacks[call_id] = PendingPlayback(playback_id, outcome)
+        self._start_playback_timeout(call_id, playback_id, settings.mind_playback_start_timeout)
+        request = TTSRequest(call_id=call_id, text=text, playback_id=playback_id)
+        try:
+            await self.nats_client.publish(self.nats_tts, request.model_dump_json().encode())
+        except Exception:
+            logger.exception("[{}] Не удалось отправить запрос TTS", call_id)
+            await self._handle_playback_event(
+                ControlMessage(
+                    action=ControlAction.PLAYBACK_FAILED,
+                    call_id=call_id,
+                    playback_id=playback_id,
+                )
+            )
+
+    async def _execute_dialog_step(self, call_id: str, processor_func, *args):
+        state = self.dialog_manager.states.get(call_id)
+        if processor_func != self.dialog_manager.process_start and (
+            state is None or state.step == DialogStep.FINISHED
         ):
             return
+        result = processor_func(call_id, *args)
 
-        if result.get("full_answer"):
-            logger.success(f"[{call_id}] Ответ: '{result['full_answer']}'")
+        if result.outcome:
+            try:
+                self._save_dialogue(call_id, result.outcome)
+            except sqlite3.Error:
+                logger.error("[{}] Не удалось сохранить диалог ЕДС", call_id)
+                await self._send_control(call_id, ControlAction.TRANSFER_TO_OPERATOR)
+                await self._cleanup_call(call_id, reason="storage_error")
+                return
+            self._cancel_timeout(self.turn_timeouts, call_id)
+            self._cancel_timeout(self.silence_timeouts, call_id)
+            self._cancel_timeout(self.speech_start_timeouts, call_id)
 
-        if result["transfer_to_operator"]:
-            if result["reply_text"]:
-                logger.info(f"[{call_id}] Бот: {result['reply_text']}")
-                tts_req = TTSRequest(call_id=call_id, text=result["reply_text"])
-                await self.nats_client.publish(
-                    self.nats_tts,
-                    tts_req.model_dump_json().encode("utf-8"),
-                )
-                sleep_time = min(len(result["reply_text"]) * 0.08 + 1.0, 5.0)
-                await asyncio.sleep(sleep_time)
+        if result.reply_text:
+            options = self.call_audio_options.get(call_id)
+            if options and options.playback_events:
+                await self._request_playback(call_id, result.reply_text, result.outcome)
+                return
+            request = TTSRequest(call_id=call_id, text=result.reply_text)
+            await self.nats_client.publish(self.nats_tts, request.model_dump_json().encode())
 
-            logger.warning(
-                f"[{call_id}] Угроза жизни/Запрос оператора! Выполняю перевод..."
-            )
-            msg = ControlMessage(
-                action=ControlAction.TRANSFER_TO_OPERATOR, call_id=call_id
-            )
-            await self.nats_client.publish(
-                self.nats_calls,
-                msg.model_dump_json().encode("utf-8"),
-            )
-            await self._cleanup_call(call_id, reason="transfer_to_operator")
-            return
-
-        if result["reply_text"]:
-            logger.info(f"[{call_id}] Бот: {result['reply_text']}")
-            tts_req = TTSRequest(call_id=call_id, text=result["reply_text"])
-            await self.nats_client.publish(
-                self.nats_tts,
-                tts_req.model_dump_json().encode("utf-8"),
-            )
+        if result.outcome:
+            if result.reply_text:
+                await asyncio.sleep(min(len(result.reply_text) * 0.08 + 1.0, 5.0))
+            await self._finish_call(call_id, result.outcome)
+        elif result.reply_text:
             self._start_silence_timeout(call_id)
 
-        if result["completed_dialogue"]:
-            logger.success(f"[{call_id}] Диалог завершён:\n{result['completed_dialogue']}")
-            analysis_request = IncidentAnalysisRequest(
-                call_id=call_id,
-                completed_dialogue=result["completed_dialogue"],
-            )
-            await self.nats_client.publish(
-                "incidents.new",
-                analysis_request.model_dump_json().encode("utf-8"),
-            )
-
-            if call_id in self.active_subscriptions:
-                sub = self.active_subscriptions.pop(call_id)
-                try:
-                    await sub.unsubscribe()
-                except Exception:
-                    pass
-
-            if call_id in self.silence_timeouts:
-                self.silence_timeouts.pop(call_id).cancel()
-            if call_id in self.speech_start_timeouts:
-                self.speech_start_timeouts.pop(call_id).cancel()
-
-            if result.get("reply_text"):
-                sleep_time = min(len(result["reply_text"]) * 0.08 + 1.0, 5.0)
-                logger.debug(
-                    f"[{call_id}] Жду {round(sleep_time, 1)}с, чтобы бот договорил прощание..."
-                )
-                await asyncio.sleep(sleep_time)
-
-            msg = ControlMessage(action=ControlAction.DISCONNECT, call_id=call_id)
-            await self.nats_client.publish(
-                self.nats_calls,
-                msg.model_dump_json().encode("utf-8"),
-            )
-            await self._cleanup_call(call_id, reason="form_completed")
-
     async def setup(self) -> None:
+        self._outbox_task = self._loop.create_task(self._publish_dialogues())
         self._watchdog_task = self._loop.create_task(self._watchdog_loop())
         await self.nats_client.subscribe(
             subject=self.nats_calls,
@@ -367,8 +533,13 @@ class MindService(BaseMicroservice):
         if self._watchdog_task:
             self._watchdog_task.cancel()
 
+        if self._outbox_task:
+            self._outbox_task.cancel()
+            await asyncio.gather(self._outbox_task, return_exceptions=True)
+
         active_calls = list(self.active_subscriptions.keys())
         for call_id in active_calls:
+            self._save_dialogue(call_id, DialogueOutcome.INTERRUPTED)
             await self._cleanup_call(call_id, reason="service_shutdown")
 
         await super().shutdown()

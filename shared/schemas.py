@@ -19,21 +19,29 @@ class ControlAction(str, Enum):
     MUTE_VAD = "mute_vad"
     UNMUTE_VAD = "unmute_vad"
     USER_SPEECH_START = "user_speech_start"
+    PLAYBACK_STARTED = "playback_started"
+    PLAYBACK_FINISHED = "playback_finished"
+    PLAYBACK_FAILED = "playback_failed"
+    STOP_PLAYBACK = "stop_playback"
 
 
 class DialogStep(str, Enum):
-    GREETING = "GREETING"
     WHAT_HAPPENED = "WHAT_HAPPENED"
     ADDRESS = "ADDRESS"
     CONFIRM_ADDRESS = "CONFIRM_ADDRESS"
     NAME = "NAME"
-    ADD_INFO = "ADD_INFO"
     FINISHED = "FINISHED"
 
 
 class ControlMessage(BaseMessage):
     action: ControlAction
     extra: Dict[str, Any] = {}
+    playback_id: Optional[str] = None
+
+
+class CallAudioOptions(BaseModel):
+    playback_events: bool = False
+    barge_in: bool = False
 
 
 class AudioMetadata(BaseMessage):
@@ -42,6 +50,7 @@ class AudioMetadata(BaseMessage):
     vad_reason: Optional[str] = None
     synthesized_at: Optional[float] = None
     extra: Dict[str, Any] = {}
+    playback_id: Optional[str] = None
 
 
 class STTResult(BaseMessage):
@@ -54,7 +63,35 @@ class STTResult(BaseMessage):
 class TTSRequest(BaseMessage):
     text: str
     action: ControlAction = ControlAction.PLAY_TTS
+    playback_id: Optional[str] = None
 
 
-class IncidentAnalysisRequest(BaseMessage):
+class DialogueOutcome(str, Enum):
+    COMPLETED = "completed"
+    TRANSFERRED = "transferred"
+    CALLER_HANGUP = "caller_hangup"
+    TIMEOUT = "timeout"
+    INTERRUPTED = "interrupted"
+
+
+class DialogueMessage(BaseModel):
+    role: str
+    text: str
+
+
+class EdsDialogueFinished(BaseMessage):
+    schema_version: int = 1
+    event_id: str
+    started_at: float
+    ended_at: float = Field(default_factory=time.time)
+    outcome: DialogueOutcome
+    description: Optional[str] = None
+    address_raw: Optional[str] = None
+    address_confirmed: bool = False
+    caller_name: Optional[str] = None
+    messages: list[DialogueMessage] = Field(default_factory=list)
+
+
+class IncidentAnalysisRequest(BaseModel):
+    call_id: str
     completed_dialogue: str

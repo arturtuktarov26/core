@@ -1,245 +1,148 @@
 import re
 import time
-from typing import Dict, List, Optional
+from typing import Optional
 
 from pydantic import BaseModel, Field
 
-from shared.schemas import DialogStep
+from shared.schemas import DialogStep, DialogueMessage, DialogueOutcome, EdsDialogueFinished
 from worker_mind.consts import (
-    ADD_INFO_PHRASE,
     ADDRESS_CONFIRM_PHRASE,
     ADDRESS_LANDMARK_PHRASE,
     ADDRESS_PHRASE,
     CRITICAL_WORDS,
     FINISHED_PHRASE,
     GREETING_PHRASE,
-    GREETING_THREAT_WORDS,
     IS_CONFIRMATION_WORDS,
-    NAME_ADDRESS_CONFIRMED_PHRASE,
     NAME_PROMPT_PHRASE,
+    NEGATIVE_WORDS,
+    OPERATOR_ONLY_REQUESTS,
     OPERATOR_WORDS,
     SILENCE_REPLY_MAP,
     TRANSFER_TO_OPERATOR_PHRASE,
     UNKNOWN_ADDRESS_PHRASES,
-    WHAT_HAPPENED_PHRASE,
 )
 
 
 class DialogResult(BaseModel):
-    full_answer: str
     reply_text: Optional[str] = None
-    transfer_to_operator: bool = False
-    completed_dialogue: Optional[str] = None
-
-
-def clean_corrected_address(text: str) -> str:
-    cleaned = re.sub(
-        r"\b(?:не\s+правильно|нет|неверно|не|другой)\b[\s,.:;!?-]*",
-        "",
-        text,
-        flags=re.IGNORECASE,
-    )
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.:;!?-")
-    return cleaned or "не распознано"
+    outcome: Optional[DialogueOutcome] = None
 
 
 class CallState(BaseModel):
     call_id: str
-    step: DialogStep = DialogStep.GREETING
-    address_landmark_requested: bool = False
-    current_answer: List[str] = Field(default_factory=list)
-    dialog_history: List[Dict[str, str]] = Field(default_factory=list)
+    step: DialogStep = DialogStep.WHAT_HAPPENED
+    started_at: float = Field(default_factory=time.time)
     last_active: float = Field(default_factory=time.time)
+    current_answer: list[str] = Field(default_factory=list)
+    messages: list[DialogueMessage] = Field(default_factory=list)
+    description: Optional[str] = None
+    address_raw: Optional[str] = None
+    address_confirmed: bool = False
+    caller_name: Optional[str] = None
+    address_landmark_requested: bool = False
+    retries: int = 0
 
-    def add_dialog_message(self, role: str, text: str) -> None:
-        text = text.strip()
-        if text:
-            self.dialog_history.append({"role": role, "text": text})
+    def consume_answer(self) -> str:
+        answer = " ".join(self.current_answer).strip()
+        self.current_answer.clear()
+        if answer:
+            self.messages.append(DialogueMessage(role="caller", text=answer))
+        return answer
 
-    def render_dialogue(self) -> str:
-        return "\n".join(
-            f"{message['role']}: {message['text']}"
-            for message in self.dialog_history
+    def finish(self, outcome: DialogueOutcome) -> EdsDialogueFinished:
+        self.consume_answer()
+        return EdsDialogueFinished(
+            call_id=self.call_id,
+            event_id=f"eds:{self.call_id}:finished",
+            started_at=self.started_at,
+            outcome=outcome,
+            description=self.description,
+            address_raw=self.address_raw,
+            address_confirmed=self.address_confirmed,
+            caller_name=self.caller_name,
+            messages=self.messages,
         )
 
 
 class DialogManager:
     def __init__(self):
-        self.states: Dict[str, CallState] = {}
+        self.states: dict[str, CallState] = {}
         self.handlers = {
-            DialogStep.GREETING: self._handle_greeting,
-            DialogStep.WHAT_HAPPENED: self._handle_what_happened,
+            DialogStep.WHAT_HAPPENED: self._handle_description,
             DialogStep.ADDRESS: self._handle_address,
             DialogStep.CONFIRM_ADDRESS: self._handle_confirm_address,
             DialogStep.NAME: self._handle_name,
-            DialogStep.ADD_INFO: self._handle_add_info,
         }
 
-    def _result(
-        self,
-        state: Optional[CallState],
-        full_answer: str,
-        reply_text: Optional[str] = None,
-        transfer_to_operator: bool = False,
-        completed_dialogue: Optional[str] = None,
-    ) -> DialogResult:
-        if transfer_to_operator and reply_text is None:
-            reply_text = TRANSFER_TO_OPERATOR_PHRASE
+    def _reply(self, state, text, next_step=None, outcome=None) -> DialogResult:
+        if next_step is not None:
+            state.step = next_step
+            state.retries = 0
+        state.messages.append(DialogueMessage(role="assistant", text=text))
+        return DialogResult(reply_text=text, outcome=outcome)
 
-        if state and reply_text:
-            state.add_dialog_message("Оператор 112", reply_text)
+    def _retry(self, state, text, outcome=DialogueOutcome.TRANSFERRED) -> DialogResult:
+        state.retries += 1
+        if state.retries >= 3:
+            return self._reply(state, TRANSFER_TO_OPERATOR_PHRASE, outcome=outcome)
+        return self._reply(state, text)
 
-        return DialogResult(
-            full_answer=full_answer,
-            reply_text=reply_text,
-            transfer_to_operator=transfer_to_operator,
-            completed_dialogue=completed_dialogue,
-        )
+    def process_start(self, call_id: str) -> DialogResult:
+        state = CallState(call_id=call_id)
+        self.states[call_id] = state
+        return self._reply(state, GREETING_PHRASE)
 
-    def get_state(self, call_id: str) -> CallState:
-        if call_id not in self.states:
-            self.states[call_id] = CallState(call_id=call_id)
-        return self.states[call_id]
-
-    def remove_state(self, call_id: str):
-        self.states.pop(call_id, None)
-
-    def append_text(self, call_id: str, text: str):
-        state = self.get_state(call_id)
-        state.last_active = time.time()
-        state.current_answer.append(text)
-
-    def process_start(self, call_id: str) -> dict:
-        state = self.get_state(call_id)
-        state.step = DialogStep.GREETING
-        return self._result(
-            state,
-            full_answer="",
-            reply_text=GREETING_PHRASE,
-        ).model_dump()
-
-    def process_silence(self, call_id: str) -> dict:
-        state = self.states.get(call_id)
-        if not state:
-            return DialogResult(full_answer="").model_dump()
-
-        state.last_active = time.time()
-        reply_text = SILENCE_REPLY_MAP.get(state.step, "Повторите, пожалуйста.")
+    def process_silence(self, call_id: str) -> DialogResult:
+        state = self.states[call_id]
+        prompt = SILENCE_REPLY_MAP[state.step]
         if state.step == DialogStep.ADDRESS and state.address_landmark_requested:
-            reply_text = ADDRESS_LANDMARK_PHRASE
+            prompt = ADDRESS_LANDMARK_PHRASE
+        return self._retry(state, prompt, outcome=DialogueOutcome.TIMEOUT)
 
-        return self._result(
-            state,
-            full_answer="",
-            reply_text=reply_text,
-        ).model_dump()
+    def process_complete_answer(self, call_id: str) -> DialogResult:
+        state = self.states[call_id]
+        answer = state.consume_answer()
+        if not answer:
+            return DialogResult()
 
-    def process_complete_answer(self, call_id: str) -> dict:
-        state = self.states.get(call_id)
-        if not state or not state.current_answer:
-            return DialogResult(full_answer="").model_dump()
+        words = set(re.findall(r"[а-яё]+", answer.lower()))
+        if words & (OPERATOR_WORDS | CRITICAL_WORDS):
+            return self._reply(state, TRANSFER_TO_OPERATOR_PHRASE, outcome=DialogueOutcome.TRANSFERRED)
 
-        full_text = " ".join(state.current_answer)
-        state.current_answer.clear()
-        state.last_active = time.time()
-        state.add_dialog_message("Абонент", full_text)
+        return self.handlers[state.step](state, answer, words)
 
-        text_lower = full_text.lower()
-        words = set(re.findall(r"[а-яё]+", text_lower))
+    def _confirmed(self, words) -> bool:
+        return len(words) <= 4 and bool(words & IS_CONFIRMATION_WORDS) and not words & NEGATIVE_WORDS
 
-        if (words & OPERATOR_WORDS) or (words & CRITICAL_WORDS):
-            return self._result(
-                state,
-                full_answer=full_text,
-                transfer_to_operator=True,
-            ).model_dump()
+    def _handle_description(self, state, answer, words):
+        state.description = answer
+        if any(phrase in answer.lower() for phrase in OPERATOR_ONLY_REQUESTS):
+            return self._reply(state, TRANSFER_TO_OPERATOR_PHRASE, outcome=DialogueOutcome.TRANSFERRED)
+        return self._reply(state, ADDRESS_PHRASE, DialogStep.ADDRESS)
 
-        handler = self.handlers.get(state.step)
-        if handler:
-            return handler(state, full_text, text_lower).model_dump()
-
-        return self._result(state, full_answer=full_text).model_dump()
-
-    def _is_confirmation(self, text_lower: str) -> bool:
-        words = set(re.findall(r"[а-яё]+", text_lower))
-        return len(words) <= 4 and bool(words & IS_CONFIRMATION_WORDS)
-
-    def _is_unknown_address(self, text_lower: str) -> bool:
-        return any(phrase in text_lower for phrase in UNKNOWN_ADDRESS_PHRASES)
-
-    def _handle_greeting(
-        self, state: CallState, text: str, text_lower: str
-    ) -> DialogResult:
-        words = set(re.findall(r"[а-яё]+", text_lower))
-        if words & GREETING_THREAT_WORDS:
-            return self._result(state, full_answer=text, transfer_to_operator=True)
-
-        state.step = DialogStep.WHAT_HAPPENED
-        return self._result(state, full_answer=text, reply_text=WHAT_HAPPENED_PHRASE)
-
-    def _handle_what_happened(
-        self, state: CallState, text: str, text_lower: str
-    ) -> DialogResult:
-        state.step = DialogStep.ADDRESS
-        state.address_landmark_requested = False
-        return self._result(
-            state,
-            full_answer=text,
-            reply_text=ADDRESS_PHRASE,
-        )
-
-    def _handle_address(
-        self, state: CallState, text: str, text_lower: str
-    ) -> DialogResult:
-        if self._is_unknown_address(text_lower) and not state.address_landmark_requested:
+    def _handle_address(self, state, answer, words):
+        if any(phrase in answer.lower() for phrase in UNKNOWN_ADDRESS_PHRASES):
             state.address_landmark_requested = True
-            return self._result(
-                state,
-                full_answer=text,
-                reply_text=ADDRESS_LANDMARK_PHRASE,
-            )
+            return self._retry(state, ADDRESS_LANDMARK_PHRASE)
+        state.address_raw = answer
+        return self._reply(state, ADDRESS_CONFIRM_PHRASE.format(addr=answer), DialogStep.CONFIRM_ADDRESS)
 
-        state.step = DialogStep.CONFIRM_ADDRESS
-        state.address_landmark_requested = False
-        return self._result(
-            state,
-            full_answer=text,
-            reply_text=ADDRESS_CONFIRM_PHRASE.format(addr=text),
-        )
+    def _handle_confirm_address(self, state, answer, words):
+        if self._confirmed(words):
+            state.address_confirmed = True
+            return self._reply(state, NAME_PROMPT_PHRASE, DialogStep.NAME)
+        correction = re.sub(
+            r"^(?:(?:нет|неверно|неправильно|не правильно)(?=[\s,.!?]|$)[\s,.!?]*)+",
+            "",
+            answer,
+            flags=re.IGNORECASE,
+        ).strip()
+        if not correction or correction.lower() == "не так":
+            return self._retry(state, "Назовите, пожалуйста, правильный адрес.")
+        state.address_raw = correction
+        return self._retry(state, ADDRESS_CONFIRM_PHRASE.format(addr=correction))
 
-    def _handle_confirm_address(
-        self, state: CallState, text: str, text_lower: str
-    ) -> DialogResult:
-        if self._is_confirmation(text_lower):
-            state.step = DialogStep.NAME
-            return self._result(state, full_answer=text, reply_text=NAME_PROMPT_PHRASE)
-
-        corrected_address = clean_corrected_address(text)
-        state.step = DialogStep.NAME
-        return self._result(
-            state,
-            full_answer=text,
-            reply_text=NAME_ADDRESS_CONFIRMED_PHRASE.format(address=corrected_address),
-        )
-
-    def _handle_name(
-        self, state: CallState, text: str, text_lower: str
-    ) -> DialogResult:
-        state.step = DialogStep.ADD_INFO
-        return self._result(
-            state,
-            full_answer=text,
-            reply_text=ADD_INFO_PHRASE,
-        )
-
-    def _handle_add_info(
-        self, state: CallState, text: str, text_lower: str
-    ) -> DialogResult:
-        state.step = DialogStep.FINISHED
-        reply_text = FINISHED_PHRASE
-        state.add_dialog_message("Оператор 112", reply_text)
-        return DialogResult(
-            full_answer=text,
-            reply_text=reply_text,
-            completed_dialogue=state.render_dialogue(),
-        )
+    def _handle_name(self, state, answer, words):
+        if answer.lower().strip(" .,!") not in {"нет", "пропустить", "не хочу", "не скажу"}:
+            state.caller_name = answer
+        return self._reply(state, FINISHED_PHRASE, outcome=DialogueOutcome.COMPLETED)

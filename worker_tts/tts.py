@@ -56,6 +56,7 @@ class TTSModule:
             self.model = None
 
         self.on_result_callback = None
+        self.on_error_callback = None
         self.normalizer = TextNormalizer()
         self.accentor = Accentor()
 
@@ -74,23 +75,13 @@ class TTSModule:
 
             text, meta = item
 
-            if not self.model:
-                logger.error("Синтезатор не инициализирован, игнорирую задачу.")
-                self.text_queue.task_done()
-                continue
-
-            logger.debug(f"Начато озвучивание: '{text}'")
-
-            normalized_text = self._normalize_text(text)
-            if normalized_text != text:
-                logger.debug(f"Текст после нормализации: '{normalized_text}'")
-
-            stressed_text = self._add_stress(normalized_text)
-            if stressed_text != normalized_text:
-                logger.debug(f"Текст с ударениями: '{stressed_text}'")
-
-            infer_start = time.time()
             try:
+                if self.model is None:
+                    raise RuntimeError("Синтезатор не инициализирован")
+                normalized_text = self._normalize_text(text)
+                stressed_text = self._add_stress(normalized_text)
+
+                infer_start = time.time()
                 with torch.no_grad():
                     audio_tensor = self.model.apply_tts(
                         text=stressed_text,
@@ -106,7 +97,7 @@ class TTSModule:
                 audio_duration = len(samples_np) / self.sample_rate
 
                 logger.info(
-                    f"Синтезировано: '{text[:30]}...' | "
+                    "Синтез завершён | "
                     f"Длина аудио: {round(audio_duration, 2)}с | "
                     f"Инференс: {round(infer_time, 3)}с"
                 )
@@ -124,8 +115,10 @@ class TTSModule:
 
             except Exception as e:
                 logger.error(f"Ошибка при генерации TTS: {e}")
-
-            self.text_queue.task_done()
+                if self.on_error_callback:
+                    self.on_error_callback(meta)
+            finally:
+                self.text_queue.task_done()
 
     def start_worker(self):
         logger.info("Запуск фонового TTS воркера...")

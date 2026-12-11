@@ -8,17 +8,26 @@ wheels/
 
 # Virtual environments
 .venv
+venv/
+env/
 
 # Data
 data/
+/models/
+/logs/
+*.log
 
 # Test
 test/
 
 # Environment variables
 .env
+.env.*
+!.env.example
 
 # Other
+.DS_Store
+._*
 .python-version
 pyproject.toml
 uv.lock

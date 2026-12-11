@@ -4,7 +4,9 @@ services:
     ports:
       - "4222:4222" # Client port
       - "8222:8222" # Web UI port
-    command: ["-js", "-m", "8222"] # Enable JetStream and Web UI
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    volumes:
+      - nats-data:/data # Enable JetStream and Web UI
     networks:
       - bots-net
 
@@ -54,6 +56,7 @@ services:
       - NATS_URL=nats://nats:4222
     volumes:
       - ./data/logs:/app/data/logs
+      - ./data/dialogues:/app/data/dialogues
     depends_on:
       - nats
     deploy:
@@ -82,3 +85,6 @@ services:
 networks:
   bots-net:
     driver: bridge
+
+volumes:
+  nats-data:

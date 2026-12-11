@@ -88,7 +88,7 @@ class STTModule:
 
             if text:
                 logger.info(
-                    f"Распознано [{round(duration, 1)}с]: {text} (Инференс: {round(infer_time, 3)}с)"
+                    f"Распознано [{round(duration, 1)}с] (Инференс: {round(infer_time, 3)}с)"
                 )
             else:
                 logger.info(

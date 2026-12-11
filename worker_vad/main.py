@@ -8,7 +8,7 @@ from loguru import logger
 from shared.base_service import BaseMicroservice
 from shared.logger import setup_logger
 from shared.settings import settings
-from shared.schemas import ControlAction, ControlMessage, AudioMetadata
+from shared.schemas import AudioMetadata, CallAudioOptions, ControlAction, ControlMessage
 from worker_vad.vad import VADModule
 
 
@@ -24,10 +24,14 @@ class VADService(BaseMicroservice):
         self.vad_module.on_speech_start_callback = self.on_speech_start
 
         self.active_subscriptions = {}  # call_id -> NATS Subscription
+        self.call_audio_options: dict[str, CallAudioOptions] = {}
+        self.legacy_mute_until: dict[str, float] = {}
 
     def on_speech_start(self, meta: AudioMetadata) -> None:
         msg = ControlMessage(
-            action=ControlAction.USER_SPEECH_START, call_id=meta.call_id
+            action=ControlAction.USER_SPEECH_START,
+            call_id=meta.call_id,
+            playback_id=meta.playback_id,
         )
         self.publish_sync(self.nats_control, msg.model_dump_json().encode("utf-8"))
         logger.debug(f"[{meta.call_id}] Сигнал начало речи передан в Mind")
@@ -63,6 +67,7 @@ class VADService(BaseMicroservice):
                         f"[{call_id}] Вызов уже обрабатывается этим контейнером."
                     )
                 else:
+                    options = CallAudioOptions(**control.extra)
                     logger.info(
                         f"[{call_id}] Принят вызов. Создана прямая подписка на: {personal_topic}"
                     )
@@ -70,15 +75,22 @@ class VADService(BaseMicroservice):
                         subject=personal_topic, callback=self.handle_audio_message
                     )
                     self.active_subscriptions[call_id] = sub
+                    self.call_audio_options[call_id] = options
                 if msg.reply:
                     reply_payload = json.dumps(
                         {"status": "ok", "audio_topic": personal_topic}
                     ).encode("utf-8")
                     await self.nats_client.publish(msg.reply, reply_payload)
 
-            elif action in [ControlAction.STOP_CALL, ControlAction.DISCONNECT]:
+            elif action in (
+                ControlAction.STOP_CALL,
+                ControlAction.DISCONNECT,
+                ControlAction.TRANSFER_TO_OPERATOR,
+            ):
                 logger.info(f"[{call_id}] Завершение вызова по команде ({action}).")
 
+                self.call_audio_options.pop(call_id, None)
+                self.legacy_mute_until.pop(call_id, None)
                 if call_id in self.active_subscriptions:
                     sub = self.active_subscriptions.pop(call_id)
                     await sub.unsubscribe()
@@ -89,12 +101,12 @@ class VADService(BaseMicroservice):
                     await self.nats_client.publish(msg.reply, b'{"status": "ok"}')
 
             elif action == ControlAction.MUTE_VAD:
+                options = self.call_audio_options.get(call_id)
+                if options is None or options.playback_events:
+                    return
                 duration = float(control.extra.get("duration", 0.0))
                 if duration > 0:
-                    state = self.vad_module._get_state(call_id)
-                    state.ignore_until = (
-                        time.time() + duration + 0.3
-                    )  # на сетевые задержки
+                    self.legacy_mute_until[call_id] = time.monotonic() + duration + 0.3
                     logger.info(
                         f"[{call_id}] VAD отключен на {round(duration, 2)}с (звучит синтез)"
                     )
@@ -104,30 +116,37 @@ class VADService(BaseMicroservice):
 
     async def handle_audio_message(self, msg) -> None:
         try:
-            split_data = msg.data.split(b"\n--META--\n", 1)
+            call_id = msg.subject.removeprefix("audio.in.")
+            options = self.call_audio_options.get(call_id)
+            if options is None:
+                return
 
-            topic_parts = msg.subject.split(".")
-            call_id = topic_parts[-1] if len(topic_parts) >= 3 else "default"
-
-            if len(split_data) == 2:
-                meta_bytes, audio_bytes = split_data
-                meta_dict = json.loads(meta_bytes.decode("utf-8"))
-                meta = AudioMetadata(**meta_dict)
+            frame_bytes = settings.stt_chunk * 2
+            audio_bytes = msg.data
+            if len(audio_bytes) != frame_bytes and audio_bytes.startswith(b"{"):
+                meta_bytes, _, audio_bytes = audio_bytes.partition(b"\n")
+                if len(audio_bytes) != frame_bytes:
+                    audio_bytes = audio_bytes.removeprefix(b"--META--\n")
+                meta = AudioMetadata.model_validate_json(meta_bytes)
                 meta.call_id = call_id
             else:
                 meta = AudioMetadata(call_id=call_id)
-                audio_bytes = msg.data
 
-            meta.received_at = time.time()
-
-            audio_bytes = audio_bytes[: len(audio_bytes) & ~1]
-            audio_int16 = np.frombuffer(audio_bytes, dtype=np.int16)
-
-            try:
-                audio_float32 = audio_int16.astype(np.float32) / 32768.0
-            except ValueError:
+            if len(audio_bytes) != frame_bytes:
+                logger.warning(f"[{call_id}] Некорректный размер аудиокадра: {len(audio_bytes)}")
                 return
 
+            meta.received_at = time.time()
+            if options.playback_events:
+                muted = bool(meta.playback_id) and not options.barge_in
+            else:
+                muted = time.monotonic() < self.legacy_mute_until.get(call_id, 0.0)
+
+            if muted:
+                audio_float32 = np.zeros(settings.stt_chunk, dtype=np.float32)
+            else:
+                audio_int16 = np.frombuffer(audio_bytes, dtype="<i2")
+                audio_float32 = audio_int16.astype(np.float32) / 32768.0
             self.vad_module.audio_queue.put((audio_float32, meta))
 
         except Exception as e:

@@ -1,6 +1,7 @@
 from pathlib import Path
 from typing import ClassVar
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -50,6 +51,11 @@ class Settings(BaseSettings):
     # Calls / Mind
     calls_nats_control: str = "calls.control"
     mind_silence_timeout: float = 10.0
+    mind_playback_start_timeout: float = Field(default=20.0, gt=0)
+    mind_playback_finish_timeout: float = Field(default=30.0, gt=0)
+    eds_dialogue_db: Path = BASE_DIR / "data/dialogues/eds.sqlite3"
+    eds_dialogue_subject: str = "dialogue.new"
+    eds_dialogue_stream: str = "EDS_DIALOGUES"
     vad_nats_publish: str = "stt.audio"
     vad_nats_queue: str = "vad.workers"
 

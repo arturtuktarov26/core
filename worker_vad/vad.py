@@ -24,7 +24,6 @@ class StreamState:
         self.is_speaking = False
         self.silence_counter = 0
         self.last_active = time.time()
-        self.ignore_until = 0.0
 
 
 class VADModule:
@@ -82,9 +81,6 @@ class VADModule:
 
                 state = self._get_state(call_id)
                 state.last_active = time.time()
-
-                if time.time() < state.ignore_until:
-                    audio_float32 = np.zeros_like(audio_float32)
 
                 tensor_chunk = torch.from_numpy(audio_float32)
                 prob = state.vad_model(tensor_chunk, settings.stt_rate).item()
