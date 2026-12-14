@@ -2,8 +2,8 @@ import copy
 import queue
 import threading
 import time
-from typing import Any
 from collections import deque
+from uuid import uuid4
 from loguru import logger
 
 import numpy as np
@@ -22,6 +22,8 @@ class StreamState:
         self.audio_buffer = []
         self.pre_buffer = deque(maxlen=settings.vad_pre_speech_chunks)
         self.is_speaking = False
+        self.utterance_id = None
+        self.segment_index = 0
         self.silence_counter = 0
         self.last_active = time.time()
 
@@ -73,11 +75,9 @@ class VADModule:
                     break
 
                 audio_float32, meta = item
-                call_id = (
-                    meta.call_id
-                    if isinstance(meta, AudioMetadata)
-                    else meta.get("call_id", "default")
-                )
+                if isinstance(meta, dict):
+                    meta = AudioMetadata.model_validate({"call_id": "default", **meta})
+                call_id = meta.call_id
 
                 state = self._get_state(call_id)
                 state.last_active = time.time()
@@ -90,6 +90,9 @@ class VADModule:
                 if prob > settings.vad_threshold:
                     if not state.is_speaking:
                         state.is_speaking = True
+                        state.utterance_id = uuid4().hex if settings.enable_utterance_buffer else None
+                        state.segment_index = 0
+                        meta.utterance_id = state.utterance_id
                         state.silence_counter = 0
                         logger.debug(f"[{call_id}] Начало речи")
 
@@ -106,7 +109,7 @@ class VADModule:
                     state.silence_counter = 0
 
                     if len(state.audio_buffer) >= settings.vad_hard_limit_chunks:
-                        self._emit_speech(state, meta, "Hard-limit")
+                        self._emit_speech(state, meta, "Hard-limit", final=False)
 
                 else:
                     if state.is_speaking:
@@ -123,8 +126,8 @@ class VADModule:
                             and state.silence_counter > settings.vad_micro_pause_chunks
                         ):
                             logger.debug(f"[{call_id}] Софт-лимит")
-                            self._emit_speech(state, meta, "Soft-limit", reset_pre=True)
-                            state.is_speaking = False
+                            state.is_speaking = settings.enable_utterance_buffer
+                            self._emit_speech(state, meta, "Soft-limit", reset_pre=True, final=False)
                     else:
                         state.pre_buffer.append(audio_int16)
 
@@ -134,12 +137,17 @@ class VADModule:
                 logger.error(f"Ошибка в цикле VAD worker: {e}")
 
     def _emit_speech(
-        self, state: StreamState, meta: Any, reason: str, reset_pre: bool = False
+        self, state: StreamState, meta: AudioMetadata, reason: str,
+        reset_pre: bool = False, final: bool = True,
     ):
         if not state.audio_buffer:
             return
 
         full_speech = np.concatenate(state.audio_buffer)
+        meta.utterance_id = state.utterance_id
+        meta.segment_index = state.segment_index if state.utterance_id else 0
+        meta.is_final = final or not state.utterance_id
+        state.segment_index += 1
 
         if self.on_speech_detected_callback:
             try:

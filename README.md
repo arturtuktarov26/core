@@ -51,6 +51,14 @@ python3.12 -m venv .venv
 
 Используйте наушники и начните отвечать на вопрос, пока он звучит. Локальное проигрывание остановится, а ответ пройдёт через VAD и STT. В обычном режиме микрофон обрабатывается как тишина только во время проигрывания.
 
+### Проверка уведомления о статусе заявки
+
+```bash
+./.venv/bin/python local_voice.py --scenario ticket_status --ticket-number 001234 --status "В работе"
+```
+
+Для проверки достаточно указать `--scenario ticket_status`. Клиент сам подставит эти тестовые значения. Ответьте «да», чтобы повторить сообщение, затем «нет», чтобы завершить звонок. Бот повторяет статус до двух раз. После первого непонятного ответа или молчания он уточняет вопрос, после второго прощается.
+
 ## NATS-каналы
 
 ### `calls.control` — управление звонками
@@ -79,6 +87,32 @@ reply = await nc.request("calls.control",
     '{"call_id":"abc-123","action":"start_call","extra":{}}'.encode(), timeout=5)
 # {"status": "ok", "audio_topic": "audio.in.abc-123"}
 ```
+
+### Выбор сценария
+
+По умолчанию Mind регистрирует обращение (`registration`). Для уведомления отправьте на `calls.control` запрос с временными полями карточки:
+
+```json
+{
+  "call_id": "test-123",
+  "action": "start_call",
+  "extra": {
+    "scenario": "ticket_status",
+    "playback_events": true,
+    "payload": {"ticket_number": "001234", "status": "В работе"}
+  }
+}
+```
+
+Для каждого звонка нужен уникальный `call_id`. Номер задаётся строкой до 24 символов из цифр с возможными разделителями `-` и `/`. Статус — русскоязычный текст для озвучивания до 100 символов. Формат задаёт `TicketCard` в `shared/schemas.py`. Шлюз должен подтверждать проигрывание каждой реплики. При ошибке данных VAD отвечает `{"status":"error","error":"invalid_payload"}`.
+
+Перед запуском звонка подпишитесь на `notification.result` (настройка `NOTIFICATION_RESULT_SUBJECT`) и фильтруйте сообщения по `call_id`. Mind публикует результат через Core NATS. Уведомления обходят очередь регистрации `dialogue.new`.
+
+```json
+{"call_id":"test-123","scenario":"ticket_status","ticket_number":"001234","status":"В работе","outcome":"played","playback_completed":true}
+```
+
+`playback_completed` означает, что шлюз подтвердил окончание хотя бы одной фразы со статусом. Возможные исходы — `played`, `interrupted`, `transferred`, `timeout`, `tts_failed`, `playback_failed`, `invalid_payload`.
 
 ### Синхронизация проигрывания и перебивание
 

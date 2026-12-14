@@ -32,6 +32,7 @@ class VADService(BaseMicroservice):
             action=ControlAction.USER_SPEECH_START,
             call_id=meta.call_id,
             playback_id=meta.playback_id,
+            extra={"utterance_id": meta.utterance_id} if meta.utterance_id else {},
         )
         self.publish_sync(self.nats_control, msg.model_dump_json().encode("utf-8"))
         logger.debug(f"[{meta.call_id}] Сигнал начало речи передан в Mind")
@@ -67,7 +68,14 @@ class VADService(BaseMicroservice):
                         f"[{call_id}] Вызов уже обрабатывается этим контейнером."
                     )
                 else:
-                    options = CallAudioOptions(**control.extra)
+                    try:
+                        options, _ = CallAudioOptions.from_start(control.extra)
+                    except ValueError:
+                        if msg.reply:
+                            await self.nats_client.publish(
+                                msg.reply, b'{"status":"error","error":"invalid_payload"}'
+                            )
+                        return
                     logger.info(
                         f"[{call_id}] Принят вызов. Создана прямая подписка на: {personal_topic}"
                     )

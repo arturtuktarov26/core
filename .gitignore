@@ -17,17 +17,43 @@ data/
 /logs/
 *.log
 
-# Test
-test/
+# Generated output and temporary files
+/output/
+/tmp/
+*.tmp
+*.swp
+*~
+
+# Test reports and tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+/coverage.xml
+/junit.xml
+
+# Local database files
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
 
 # Environment variables
 .env
 .env.*
 !.env.example
 
-# Other
+# Editor and OS files
+.idea/
+.vscode/
 .DS_Store
 ._*
+Thumbs.db
 .python-version
-pyproject.toml
-uv.lock

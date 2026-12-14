@@ -25,6 +25,9 @@ class STTService(BaseMicroservice):
     def on_stt_result(self, text: str, meta: AudioMetadata) -> None:
         result = STTResult(
             call_id=meta.call_id,
+            utterance_id=meta.utterance_id,
+            segment_index=meta.segment_index,
+            is_final=meta.is_final,
             text=text,
             completed_at=time.time(),
             received_at=meta.received_at,

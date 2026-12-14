@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -18,14 +19,18 @@ from shared.schemas import (
     DialogueOutcome,
     EdsDialogueFinished,
     IncidentAnalysisRequest,
+    NotificationResult,
     STTResult,
     TTSRequest,
     DialogStep,
 )
 from worker_mind.state_machine import DialogManager
 from worker_mind.storage import DialogueStore
+from worker_mind.utterance_buffer import UtteranceBuffer
 from nats.js.errors import NotFoundError
 from worker_mind.consts import (
+    CRITICAL_WORDS,
+    OPERATOR_WORDS,
     TURN_DELAY_LONG,
     TURN_DELAY_MEDIUM,
     TURN_DELAY_SHORT,
@@ -36,6 +41,7 @@ from worker_mind.consts import (
 class PendingPlayback:
     playback_id: str
     outcome: Optional[DialogueOutcome]
+    announces_status: bool = False
     started: bool = False
 
 
@@ -54,6 +60,7 @@ class MindService(BaseMicroservice):
         self.store = DialogueStore(settings.eds_dialogue_db)
 
         self.active_subscriptions = {}
+        self.utterances: dict[str, UtteranceBuffer] = {}
         self.turn_timeouts = {}
         self.silence_timeouts = {}
         self.speech_start_timeouts = {}
@@ -71,6 +78,12 @@ class MindService(BaseMicroservice):
         state = self.dialog_manager.states.get(call_id)
         if state is None or state.step == DialogStep.FINISHED:
             return
+        if state.notification:
+            state.step = DialogStep.FINISHED
+            return
+        buffer = self.utterances.get(call_id)
+        if buffer and buffer.pending:
+            state.current_answer.append(buffer.consume())
         event = state.finish(outcome)
         self.store.save(event)
         state.step = DialogStep.FINISHED
@@ -130,6 +143,7 @@ class MindService(BaseMicroservice):
 
         logger.info(f"[{call_id}] Очистка ресурсов. Причина: {reason}")
 
+        self.utterances.pop(call_id, None)
         self.call_audio_options.pop(call_id, None)
         self._pop_playback(call_id)
         if call_id in self.turn_timeouts:
@@ -144,7 +158,27 @@ class MindService(BaseMicroservice):
                 await sub.unsubscribe()
             except Exception as e:
                 logger.warning(f"[{call_id}] Ошибка отписки от NATS: {e}")
-        self.dialog_manager.states.pop(call_id, None)
+        state = self.dialog_manager.states.pop(call_id, None)
+        if state and state.notification:
+            notification = state.notification
+            outcome = {
+                "completed": "played" if notification.playback_completed else "interrupted",
+                "client_hangup": "interrupted",
+                "service_shutdown": "interrupted",
+                "watchdog_timeout": "timeout",
+            }.get(reason, reason)
+            await self._publish_notification(NotificationResult(
+                call_id=call_id,
+                ticket_number=notification.card.ticket_number,
+                status=notification.card.status,
+                outcome=outcome,
+                playback_completed=notification.playback_completed,
+            ))
+
+    async def _publish_notification(self, result: NotificationResult) -> None:
+        await self.nats_client.publish(
+            settings.notification_result_subject, result.model_dump_json().encode()
+        )
 
     async def _watchdog_loop(self):
         try:
@@ -233,6 +267,14 @@ class MindService(BaseMicroservice):
             if not state or state.step == DialogStep.FINISHED:
                 return
 
+            buffer = self.utterances.get(call_id)
+            if buffer and buffer.pending:
+                # Missing audio must not become a confirmed, truncated answer.
+                state.current_answer.append(buffer.consume())
+                state.consume_answer()
+                await self._execute_dialog_step(call_id, self.dialog_manager.process_silence)
+                return
+
             if state.current_answer:
                 logger.warning(
                     f"[{call_id}] No STT result after speech start; processing buffered answer."
@@ -279,6 +321,7 @@ class MindService(BaseMicroservice):
             await self._handle_playback_event(
                 ControlMessage(
                     action=ControlAction.PLAYBACK_FAILED,
+                    extra={"reason": "timeout"},
                     call_id=call_id,
                     playback_id=playback_id,
                 )
@@ -315,10 +358,16 @@ class MindService(BaseMicroservice):
                 if call_id in self.dialog_manager.states:
                     await self._send_control(call_id, ControlAction.TRANSFER_TO_OPERATOR)
             finally:
-                await self._cleanup_call(call_id, reason="playback_failed")
+                reason = control.extra.get("reason")
+                if reason not in ("timeout", "tts_failed"):
+                    reason = "playback_failed"
+                await self._cleanup_call(call_id, reason=reason)
             return
 
         self._pop_playback(call_id)
+        state = self.dialog_manager.states.get(call_id)
+        if state and state.notification and playback.announces_status:
+            state.notification.playback_completed = True
         if playback.outcome:
             await self._finish_call(call_id, playback.outcome)
         elif call_id not in self.speech_start_timeouts and call_id not in self.turn_timeouts:
@@ -338,7 +387,15 @@ class MindService(BaseMicroservice):
                     )
                     return
 
-                options = CallAudioOptions(**control.extra)
+                try:
+                    options, card = CallAudioOptions.from_start(control.extra)
+                except ValueError:
+                    logger.warning("[{}] Некорректные данные start_call", call_id)
+                    if control.extra.get("scenario") == "ticket_status":
+                        await self._publish_notification(
+                            NotificationResult(call_id=call_id, outcome="invalid_payload")
+                        )
+                    return
                 personal_topic = f"{self.nats_results}.{call_id}"
                 logger.info(
                     f"[{call_id}] Новый звонок. Прослушка STT: '{personal_topic}'"
@@ -349,9 +406,11 @@ class MindService(BaseMicroservice):
                 )
                 self.active_subscriptions[call_id] = sub
                 self.call_audio_options[call_id] = options
+                if settings.enable_utterance_buffer:
+                    self.utterances[call_id] = UtteranceBuffer()
 
                 await self._execute_dialog_step(
-                    call_id, self.dialog_manager.process_start
+                    call_id, self.dialog_manager.process_start, card
                 )
 
             elif action == ControlAction.USER_SPEECH_START:
@@ -360,6 +419,10 @@ class MindService(BaseMicroservice):
                     return
                 playback = self.pending_playbacks.get(call_id)
                 if playback and control.playback_id and control.playback_id != playback.playback_id:
+                    return
+                buffer = self.utterances.get(call_id)
+                utterance_id = control.extra.get("utterance_id")
+                if buffer and utterance_id and not buffer.start(utterance_id):
                     return
                 state.last_active = time.time()
                 if call_id in self.silence_timeouts:
@@ -398,15 +461,28 @@ class MindService(BaseMicroservice):
             call_id = stt_result.call_id
             text = stt_result.text.strip()
 
-            if call_id in self.speech_start_timeouts:
-                self._cancel_timeout(self.speech_start_timeouts, call_id)
-
-            if call_id in self.silence_timeouts:
-                self._cancel_timeout(self.silence_timeouts, call_id)
-
             state_obj = self.dialog_manager.states.get(call_id)
             if state_obj is None or state_obj.step == DialogStep.FINISHED:
                 return
+
+            buffer = self.utterances.get(call_id)
+            if buffer and stt_result.utterance_id:
+                if not buffer.add(stt_result):
+                    return
+                state_obj.last_active = time.time()
+                self._cancel_timeout(self.turn_timeouts, call_id)
+                self._cancel_timeout(self.silence_timeouts, call_id)
+                if not buffer.complete:
+                    if set(re.findall(r"[а-яё]+", text.lower())) & (CRITICAL_WORDS | OPERATOR_WORDS):
+                        state_obj.current_answer.append(buffer.consume())
+                        await self._execute_dialog_step(call_id, self.dialog_manager.process_complete_answer)
+                    else:
+                        self._start_speech_start_timeout(call_id)
+                    return
+                text = buffer.consume()
+
+            self._cancel_timeout(self.speech_start_timeouts, call_id)
+            self._cancel_timeout(self.silence_timeouts, call_id)
 
             if not text:
                 logger.info(f"[{call_id}] STT вернул пустой текст.")
@@ -458,7 +534,7 @@ class MindService(BaseMicroservice):
             await self._cleanup_call(call_id, reason=outcome.value)
 
     async def _request_playback(
-        self, call_id: str, text: str, outcome: Optional[DialogueOutcome]
+        self, call_id: str, text: str, outcome: Optional[DialogueOutcome], announces_status: bool
     ) -> None:
         self._cancel_timeout(self.turn_timeouts, call_id)
         self._cancel_timeout(self.silence_timeouts, call_id)
@@ -470,7 +546,7 @@ class MindService(BaseMicroservice):
             return
 
         playback_id = uuid4().hex
-        self.pending_playbacks[call_id] = PendingPlayback(playback_id, outcome)
+        self.pending_playbacks[call_id] = PendingPlayback(playback_id, outcome, announces_status)
         self._start_playback_timeout(call_id, playback_id, settings.mind_playback_start_timeout)
         request = TTSRequest(call_id=call_id, text=text, playback_id=playback_id)
         try:
@@ -508,7 +584,9 @@ class MindService(BaseMicroservice):
         if result.reply_text:
             options = self.call_audio_options.get(call_id)
             if options and options.playback_events:
-                await self._request_playback(call_id, result.reply_text, result.outcome)
+                await self._request_playback(
+                    call_id, result.reply_text, result.outcome, result.announces_status
+                )
                 return
             request = TTSRequest(call_id=call_id, text=result.reply_text)
             await self.nats_client.publish(self.nats_tts, request.model_dump_json().encode())

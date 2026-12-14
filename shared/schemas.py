@@ -2,7 +2,7 @@ import time
 from enum import Enum
 from typing import Any, Dict, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class BaseMessage(BaseModel):
@@ -30,6 +30,7 @@ class DialogStep(str, Enum):
     ADDRESS = "ADDRESS"
     CONFIRM_ADDRESS = "CONFIRM_ADDRESS"
     NAME = "NAME"
+    REPEAT_STATUS = "REPEAT_STATUS"
     FINISHED = "FINISHED"
 
 
@@ -39,12 +40,49 @@ class ControlMessage(BaseMessage):
     playback_id: Optional[str] = None
 
 
+class TicketCard(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    ticket_number: str = Field(
+        pattern=r"^[0-9]+([/-][0-9]+)*$", max_length=24,
+    )
+    status: str = Field(
+        min_length=1, max_length=100, pattern=r"[а-яА-ЯёЁ]",
+    )
+
+
 class CallAudioOptions(BaseModel):
     playback_events: bool = False
     barge_in: bool = False
 
+    @classmethod
+    def from_start(cls, extra: dict) -> tuple["CallAudioOptions", Optional[TicketCard]]:
+        options = cls.model_validate(extra)
+        scenario = extra.get("scenario", "registration")
+        if scenario == "registration":
+            return options, None
+        if scenario != "ticket_status":
+            raise ValueError("Unknown scenario")
+        if "playback_events" in extra and not options.playback_events:
+            raise ValueError("Ticket notifications require playback events")
+        options.playback_events = True
+        return options, TicketCard.model_validate(extra.get("payload"))
 
-class AudioMetadata(BaseMessage):
+
+class NotificationResult(BaseMessage):
+    scenario: str = "ticket_status"
+    ticket_number: Optional[str] = None
+    status: Optional[str] = None
+    outcome: str
+    playback_completed: bool = False
+
+
+class SpeechSegment(BaseMessage):
+    utterance_id: Optional[str] = None
+    segment_index: int = Field(default=0, ge=0)
+    is_final: bool = True
+
+
+class AudioMetadata(SpeechSegment):
     received_at: Optional[float] = None
     vad_detected_at: Optional[float] = None
     vad_reason: Optional[str] = None
@@ -53,7 +91,7 @@ class AudioMetadata(BaseMessage):
     playback_id: Optional[str] = None
 
 
-class STTResult(BaseMessage):
+class STTResult(SpeechSegment):
     text: str
     completed_at: float
     received_at: Optional[float] = None

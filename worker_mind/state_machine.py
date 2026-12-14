@@ -4,7 +4,11 @@ from typing import Optional
 
 from pydantic import BaseModel, Field
 
-from shared.schemas import DialogStep, DialogueMessage, DialogueOutcome, EdsDialogueFinished
+from shared.schemas import DialogStep, DialogueMessage, DialogueOutcome, EdsDialogueFinished, TicketCard
+from worker_mind.scenarios.base import DialogResult
+from worker_mind.scenarios.ticket_status import TicketStatus
+from shared.settings import settings
+from worker_mind.address_parser import confirms_address, correct_address
 from worker_mind.consts import (
     ADDRESS_CONFIRM_PHRASE,
     ADDRESS_LANDMARK_PHRASE,
@@ -23,13 +27,9 @@ from worker_mind.consts import (
 )
 
 
-class DialogResult(BaseModel):
-    reply_text: Optional[str] = None
-    outcome: Optional[DialogueOutcome] = None
-
-
 class CallState(BaseModel):
     call_id: str
+    notification: TicketStatus | None = None
     step: DialogStep = DialogStep.WHAT_HAPPENED
     started_at: float = Field(default_factory=time.time)
     last_active: float = Field(default_factory=time.time)
@@ -38,6 +38,7 @@ class CallState(BaseModel):
     description: Optional[str] = None
     address_raw: Optional[str] = None
     address_confirmed: bool = False
+    address_rejected: bool = False
     caller_name: Optional[str] = None
     address_landmark_requested: bool = False
     retries: int = 0
@@ -87,13 +88,19 @@ class DialogManager:
             return self._reply(state, TRANSFER_TO_OPERATOR_PHRASE, outcome=outcome)
         return self._reply(state, text)
 
-    def process_start(self, call_id: str) -> DialogResult:
+    def process_start(self, call_id: str, card: TicketCard | None = None) -> DialogResult:
         state = CallState(call_id=call_id)
         self.states[call_id] = state
+        if card is not None:
+            state.step = DialogStep.REPEAT_STATUS
+            state.notification = TicketStatus(card=card)
+            return state.notification.announce()
         return self._reply(state, GREETING_PHRASE)
 
     def process_silence(self, call_id: str) -> DialogResult:
         state = self.states[call_id]
+        if state.notification:
+            return state.notification.respond("")
         prompt = SILENCE_REPLY_MAP[state.step]
         if state.step == DialogStep.ADDRESS and state.address_landmark_requested:
             prompt = ADDRESS_LANDMARK_PHRASE
@@ -109,6 +116,8 @@ class DialogManager:
         if words & (OPERATOR_WORDS | CRITICAL_WORDS):
             return self._reply(state, TRANSFER_TO_OPERATOR_PHRASE, outcome=DialogueOutcome.TRANSFERRED)
 
+        if state.notification:
+            return state.notification.respond(answer)
         return self.handlers[state.step](state, answer, words)
 
     def _confirmed(self, words) -> bool:
@@ -125,9 +134,29 @@ class DialogManager:
             state.address_landmark_requested = True
             return self._retry(state, ADDRESS_LANDMARK_PHRASE)
         state.address_raw = answer
+        state.address_rejected = False
         return self._reply(state, ADDRESS_CONFIRM_PHRASE.format(addr=answer), DialogStep.CONFIRM_ADDRESS)
 
     def _handle_confirm_address(self, state, answer, words):
+        if settings.enable_address_correction:
+            if any(phrase in answer.lower() for phrase in UNKNOWN_ADDRESS_PHRASES):
+                state.step = DialogStep.ADDRESS
+                state.address_landmark_requested = True
+                return self._retry(state, ADDRESS_LANDMARK_PHRASE)
+            if confirms_address(answer) and not state.address_rejected:
+                state.address_confirmed = True
+                return self._reply(state, NAME_PROMPT_PHRASE, DialogStep.NAME)
+            corrected = correct_address(state.address_raw or "", answer)
+            if not corrected:
+                state.address_rejected = True
+                return self._retry(state, "Назовите, пожалуйста, правильный адрес полностью.")
+            if corrected == state.address_raw and not state.address_rejected:
+                return self._retry(state, ADDRESS_CONFIRM_PHRASE.format(addr=corrected))
+            state.address_raw = corrected
+            state.address_rejected = False
+            state.address_confirmed = False
+            state.retries = 0
+            return self._reply(state, ADDRESS_CONFIRM_PHRASE.format(addr=corrected))
         if self._confirmed(words):
             state.address_confirmed = True
             return self._reply(state, NAME_PROMPT_PHRASE, DialogStep.NAME)

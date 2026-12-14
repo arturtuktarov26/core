@@ -53,6 +53,7 @@ class TTSService(BaseMicroservice):
             return
         control = ControlMessage(
             action=ControlAction.PLAYBACK_FAILED,
+            extra={"reason": "tts_failed"},
             call_id=meta.call_id,
             playback_id=meta.playback_id,
         )
