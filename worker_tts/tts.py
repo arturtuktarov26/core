@@ -1,14 +1,10 @@
 import os
-import queue
-import threading
-import time
 
 import numpy as np
 import torch
 from loguru import logger
 
 from shared.settings import settings
-from shared.schemas import AudioMetadata
 
 from worker_tts.accent import Accentor
 from worker_tts.normalizer import TextNormalizer
@@ -16,11 +12,11 @@ from worker_tts.normalizer import TextNormalizer
 
 class TTSModule:
     def __init__(self):
-        self.text_queue = queue.Queue()
         self.device = torch.device("cpu")
         torch.set_num_threads(settings.tts_num_threads)
 
         model_dir = settings.tts_model_dir
+        model_dir.mkdir(parents=True, exist_ok=True)
         local_file = os.path.join(model_dir, settings.tts_model_filename)
 
         logger.info(
@@ -53,74 +49,19 @@ class TTSModule:
             logger.warning(
                 f"Убедитесь, что {local_file} существует или доступен интернет."
             )
-            self.model = None
+            raise
 
-        self.on_result_callback = None
-        self.on_error_callback = None
         self.normalizer = TextNormalizer()
         self.accentor = Accentor()
 
-    def _normalize_text(self, text: str) -> str:
-        return self.normalizer.normalize(text)
-
-    def _add_stress(self, text: str) -> str:
-        return self.accentor.add_stress(text)
-
-    def _worker(self):
-        while True:
-            item = self.text_queue.get()
-            if item is None:
-                logger.info("TTS воркер получил команду на завершение. Остановка...")
-                break
-
-            text, meta = item
-
-            try:
-                if self.model is None:
-                    raise RuntimeError("Синтезатор не инициализирован")
-                normalized_text = self._normalize_text(text)
-                stressed_text = self._add_stress(normalized_text)
-
-                infer_start = time.time()
-                with torch.no_grad():
-                    audio_tensor = self.model.apply_tts(
-                        text=stressed_text,
-                        speaker=self.speaker,
-                        sample_rate=self.sample_rate,
-                    )
-
-                samples_np = audio_tensor.numpy()
-                audio_int16 = (samples_np * 32767).astype(np.int16)
-                audio_bytes = audio_int16.tobytes()
-
-                infer_time = time.time() - infer_start
-                audio_duration = len(samples_np) / self.sample_rate
-
-                logger.info(
-                    "Синтез завершён | "
-                    f"Длина аудио: {round(audio_duration, 2)}с | "
-                    f"Инференс: {round(infer_time, 3)}с"
-                )
-
-                if self.on_result_callback:
-                    if isinstance(meta, AudioMetadata):
-                        meta.extra["infer_time"] = infer_time
-                        meta.extra["sample_rate"] = self.sample_rate
-                        meta.extra["audio_duration"] = audio_duration
-                    else:
-                        meta["infer_time"] = str(infer_time)
-                        meta["sample_rate"] = self.sample_rate
-                        meta["audio_duration"] = str(audio_duration)
-                    self.on_result_callback(audio_bytes, meta)
-
-            except Exception as e:
-                logger.error(f"Ошибка при генерации TTS: {e}")
-                if self.on_error_callback:
-                    self.on_error_callback(meta)
-            finally:
-                self.text_queue.task_done()
-
-    def start_worker(self):
-        logger.info("Запуск фонового TTS воркера...")
-        self.worker_thread = threading.Thread(target=self._worker, daemon=True)
-        self.worker_thread.start()
+    def synthesize(self, text: str, sample_rate: int) -> bytes:
+        normalized = self.normalizer.normalize(text)
+        stressed = self.accentor.add_stress(normalized)
+        with torch.no_grad():
+            audio = self.model.apply_tts(
+                text=stressed, speaker=self.speaker, sample_rate=sample_rate
+            )
+        samples = audio.numpy()
+        if not samples.size or not np.isfinite(samples).all():
+            raise ValueError("Invalid synthesized audio")
+        return (np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes()

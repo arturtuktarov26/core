@@ -548,7 +548,13 @@ class MindService(BaseMicroservice):
         playback_id = uuid4().hex
         self.pending_playbacks[call_id] = PendingPlayback(playback_id, outcome, announces_status)
         self._start_playback_timeout(call_id, playback_id, settings.mind_playback_start_timeout)
-        request = TTSRequest(call_id=call_id, text=text, playback_id=playback_id)
+        state = self.dialog_manager.states[call_id]
+        request = TTSRequest(
+            call_id=call_id,
+            text=text,
+            playback_id=playback_id,
+            scenario="ticket_status" if state.notification else "registration",
+        )
         try:
             await self.nats_client.publish(self.nats_tts, request.model_dump_json().encode())
         except Exception:

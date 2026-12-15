@@ -1,3 +1,5 @@
+Django>=5.2,<5.3
+uvicorn>=0.30,<1
 transformers==4.41.2
 loguru>=0.7.3
 nats-py>=2.14.0

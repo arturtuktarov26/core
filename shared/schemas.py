@@ -100,6 +100,7 @@ class STTResult(SpeechSegment):
 
 class TTSRequest(BaseMessage):
     text: str
+    scenario: str = "registration"
     action: ControlAction = ControlAction.PLAY_TTS
     playback_id: Optional[str] = None
 

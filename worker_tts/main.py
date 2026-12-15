@@ -1,97 +1,177 @@
 import asyncio
-import json
+import itertools
 import time
+from dataclasses import dataclass
+from enum import IntEnum
 
 from loguru import logger
 
 from shared.base_service import BaseMicroservice
 from shared.logger import setup_logger
+from shared.phrases import CACHEABLE_PHRASES
+from shared.schemas import AudioMetadata, ControlAction, ControlMessage, TTSRequest
 from shared.settings import settings
-from shared.schemas import AudioMetadata, TTSRequest, ControlAction, ControlMessage
+from worker_tts.cache import PhraseCache
 from worker_tts.tts import TTSModule
+
+
+class Priority(IntEnum):
+    CALL = 0
+    NOTIFICATION = 1
+    HTTP = 2
+    PRELOAD = 3
+
+
+@dataclass
+class Job:
+    text: str
+    rate: int
+    meta: AudioMetadata | None = None
+    result: asyncio.Future | None = None
 
 
 class TTSService(BaseMicroservice):
     def __init__(self):
         super().__init__("TTS")
-        self.nats_listen = getattr(settings, "tts_nats_listen", "tts.text")
-        self.nats_publish = getattr(settings, "tts_nats_publish", "audio.out")
-        self.nats_queue = getattr(settings, "tts_nats_queue", "tts.workers")
-        self.nats_control = getattr(settings, "calls_nats_control", "calls.control")
-
         self.tts_module = TTSModule()
+        self.cache = None
+        if settings.tts_cache_enabled and settings.tts_mode != "http":
+            self.cache = PhraseCache(self.tts_module)
+        self.jobs = asyncio.PriorityQueue()
+        self.sequence = itertools.count()
+        self.http_slots = asyncio.Semaphore(settings.tts_http_max_requests)
 
-    def on_tts_result(self, audio_bytes: bytes, meta: AudioMetadata) -> None:
-        if self._loop and self._loop.is_running():
-            asyncio.run_coroutine_threadsafe(self._publish_audio(audio_bytes, meta), self._loop)
-
-    async def _publish_audio(self, audio_bytes: bytes, meta: AudioMetadata) -> None:
-        meta.synthesized_at = time.time()
-        try:
-            if not audio_bytes:
-                raise ValueError("Получено пустое аудио")
-
-            payload = meta.model_dump_json().encode("utf-8") + b"\n" + audio_bytes
-            await self.nats_client.publish(f"{self.nats_publish}.{meta.call_id}", payload)
-
-            if meta.playback_id is not None:
-                return
-            audio_duration = float(meta.extra.get("audio_duration", 0))
-            if audio_duration > 0:
-                control = ControlMessage(
-                    action=ControlAction.MUTE_VAD,
-                    call_id=meta.call_id,
-                    extra={"duration": audio_duration},
-                )
-                await self.nats_client.publish(self.nats_control, control.model_dump_json().encode())
-        except Exception as error:
-            logger.error("[{}] Ошибка отправки TTS: {}", meta.call_id, error)
-            self.on_tts_error(meta)
-
-    def on_tts_error(self, meta: AudioMetadata) -> None:
-        if meta.playback_id is None:
+    def _preload(self):
+        if self.cache is None or not settings.tts_cache_preload:
             return
-        control = ControlMessage(
-            action=ControlAction.PLAYBACK_FAILED,
-            extra={"reason": "tts_failed"},
-            call_id=meta.call_id,
-            playback_id=meta.playback_id,
-        )
-        self.publish_sync(self.nats_control, control.model_dump_json().encode())
+        for text in CACHEABLE_PHRASES:
+            if self.cache.load(text) is None:
+                job = Job(text, self.tts_module.sample_rate)
+                self.jobs.put_nowait((Priority.PRELOAD, next(self.sequence), job))
+        logger.info("Кеш TTS: загружено {} из {} фраз", len(self.cache.memory), len(CACHEABLE_PHRASES))
 
-    async def handle_text_message(self, msg) -> None:
+    async def synthesize_chunk(self, text: str, rate: int) -> bytes:
+        result = asyncio.get_running_loop().create_future()
+        job = Job(text, rate, result=result)
+        self.jobs.put_nowait((Priority.HTTP, next(self.sequence), job))
+        return await result
+
+    async def handle_text_message(self, msg):
         try:
-            payload_dict = json.loads(msg.data.decode("utf-8"))
-            tts_req = TTSRequest(**payload_dict)
-            call_id = tts_req.call_id
-            text = tts_req.text
+            request = TTSRequest.model_validate_json(msg.data)
+        except ValueError:
+            logger.warning("Некорректный запрос TTS в NATS")
+            return
+        priority = Priority.NOTIFICATION if request.scenario == "ticket_status" else Priority.CALL
+        meta = AudioMetadata(call_id=request.call_id, playback_id=request.playback_id)
+        job = Job(request.text, self.tts_module.sample_rate, meta=meta)
+        if self.cache is not None and request.text in self.cache.memory:
+            await self._deliver(job, self.cache.memory[request.text], 0.0)
+            return
+        self.jobs.put_nowait((priority, next(self.sequence), job))
 
-            meta = AudioMetadata(call_id=call_id, playback_id=tts_req.playback_id)
-            self.tts_module.text_queue.put((text, meta))
+    def _render(self, job):
+        cacheable = self.cache is not None and job.result is None and job.text in CACHEABLE_PHRASES
+        if cacheable:
+            # Another call or a preload job may have filled the cache while we waited.
+            pcm = self.cache.load(job.text)
+            if pcm is not None:
+                return pcm
+        pcm = self.tts_module.synthesize(job.text, job.rate)
+        if cacheable:
+            self.cache.store(job.text, pcm)
+        return pcm
 
-        except Exception as e:
-            logger.error(f"Ошибка при разборе входящего текстового сообщения: {e}")
+    def _failed(self, meta):
+        if meta is not None and meta.playback_id:
+            control = ControlMessage(
+                action=ControlAction.PLAYBACK_FAILED,
+                extra={"reason": "tts_failed"},
+                call_id=meta.call_id,
+                playback_id=meta.playback_id,
+            )
+            self.publish_sync(settings.calls_nats_control, control.model_dump_json().encode())
 
-    async def setup(self) -> None:
-        self.tts_module.on_result_callback = self.on_tts_result
-        self.tts_module.on_error_callback = self.on_tts_error
-        self.tts_module.start_worker()
+    async def _deliver(self, job, pcm, elapsed):
+        job.meta.extra.update(infer_time=elapsed, sample_rate=job.rate, audio_duration=len(pcm) / (2 * job.rate))
+        try:
+            await self._publish_audio(pcm, job.meta)
+        except Exception as error:
+            logger.error("Ошибка отправки TTS: {}", type(error).__name__)
+            self._failed(job.meta)
 
+    async def _publish_audio(self, pcm: bytes, meta: AudioMetadata):
+        meta.synthesized_at = time.time()
+        payload = meta.model_dump_json().encode() + b"\n" + pcm
+        await self.nats_client.publish(f"{settings.tts_nats_publish}.{meta.call_id}", payload)
+        if meta.playback_id is None:
+            control = ControlMessage(
+                action=ControlAction.MUTE_VAD,
+                call_id=meta.call_id,
+                extra={"duration": meta.extra["audio_duration"]},
+            )
+            await self.nats_client.publish(settings.calls_nats_control, control.model_dump_json().encode())
+
+    async def _worker(self):
+        while True:
+            priority, _, job = await self.jobs.get()
+            try:
+                if job.result is not None and job.result.cancelled():
+                    continue
+                start = time.monotonic()
+                pcm = await asyncio.to_thread(self._render, job)
+                elapsed = time.monotonic() - start
+                duration = len(pcm) / (2 * job.rate)
+                logger.info("TTS {} | аудио {:.2f} с | синтез {:.3f} с", priority.name, duration, elapsed)
+                if job.result is not None:
+                    if not job.result.done():
+                        job.result.set_result(pcm)
+                elif job.meta is not None:
+                    await self._deliver(job, pcm, elapsed)
+            except Exception as error:
+                logger.error("Ошибка TTS {}: {}", priority.name, type(error).__name__)
+                if job.result is not None:
+                    if not job.result.done():
+                        job.result.set_exception(RuntimeError("Ошибка синтеза"))
+                else:
+                    self._failed(job.meta)
+            finally:
+                self.jobs.task_done()
+
+    async def _listen_nats(self):
+        await self.nats_client.connect()
         await self.nats_client.subscribe(
-            subject=self.nats_listen,
+            subject=settings.tts_nats_listen,
             callback=self.handle_text_message,
-            queue=self.nats_queue,
+            queue=settings.tts_nats_queue,
         )
+        logger.success("TTS слушает {}", settings.tts_nats_listen)
+        await asyncio.Event().wait()
 
-    async def shutdown(self) -> None:
-        self.tts_module.text_queue.put(None)
-        await super().shutdown()
+    async def run(self):
+        self._loop = asyncio.get_running_loop()
+        self._preload()
+        tasks = [asyncio.create_task(self._worker())]
+        try:
+            if settings.tts_mode != "http":
+                tasks.append(asyncio.create_task(self._listen_nats()))
+            if settings.tts_mode != "nats":
+                from worker_tts.api import serve
+
+                tasks.append(asyncio.create_task(serve(self)))
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await self.shutdown()
 
 
 async def main():
     setup_logger(settings.logging_level, "data/logs/tts.log")
-    service = TTSService()
-    await service.run()
+    await TTSService().run()
 
 
 if __name__ == "__main__":

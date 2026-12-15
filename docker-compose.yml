@@ -72,8 +72,12 @@ services:
       - .env
     environment:
       - NATS_URL=nats://nats:4222
+      - TTS_HTTP_HOST=0.0.0.0
+    ports:
+      - "127.0.0.1:${TTS_HTTP_PORT:-8080}:${TTS_HTTP_PORT:-8080}"
     volumes:
       - ./data/models/tts:/app/data/models/tts
+      - ./data/cache/tts:/app/data/cache/tts
       - ./data/logs:/app/data/logs
     depends_on:
       - nats

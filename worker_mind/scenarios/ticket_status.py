@@ -2,6 +2,7 @@ import re
 
 from pydantic import BaseModel
 
+from shared.phrases import GOODBYE, REPEAT_CLARIFICATION
 from shared.schemas import DialogueOutcome, TicketCard
 from worker_mind.scenarios.base import DialogResult
 
@@ -9,7 +10,6 @@ from worker_mind.scenarios.base import DialogResult
 DIGITS = "ноль один два три четыре пять шесть семь восемь девять".split()
 SEPARATORS = {"-": "дефис", "/": "дробь"}
 REPEAT_QUESTION = "Хотите, чтобы я повторила информацию?"
-GOODBYE = "Спасибо. До свидания!"
 
 
 def spoken_number(number: str) -> str:
@@ -52,4 +52,4 @@ class TicketStatus(BaseModel):
         self.clarifications += 1
         if self.clarifications >= 2:
             return DialogResult(reply_text=GOODBYE, outcome=DialogueOutcome.COMPLETED)
-        return DialogResult(reply_text="Повторить номер и статус заявки? Скажите да или нет.")
+        return DialogResult(reply_text=REPEAT_CLARIFICATION)

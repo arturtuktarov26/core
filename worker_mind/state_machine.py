@@ -9,20 +9,24 @@ from worker_mind.scenarios.base import DialogResult
 from worker_mind.scenarios.ticket_status import TicketStatus
 from shared.settings import settings
 from worker_mind.address_parser import confirms_address, correct_address
-from worker_mind.consts import (
+from shared.phrases import (
     ADDRESS_CONFIRM_PHRASE,
     ADDRESS_LANDMARK_PHRASE,
     ADDRESS_PHRASE,
-    CRITICAL_WORDS,
+    CORRECT_ADDRESS,
     FINISHED_PHRASE,
+    FULL_ADDRESS,
     GREETING_PHRASE,
-    IS_CONFIRMATION_WORDS,
     NAME_PROMPT_PHRASE,
+    SILENCE_REPLY_MAP,
+    TRANSFER_TO_OPERATOR_PHRASE,
+)
+from worker_mind.consts import (
+    CRITICAL_WORDS,
+    IS_CONFIRMATION_WORDS,
     NEGATIVE_WORDS,
     OPERATOR_ONLY_REQUESTS,
     OPERATOR_WORDS,
-    SILENCE_REPLY_MAP,
-    TRANSFER_TO_OPERATOR_PHRASE,
     UNKNOWN_ADDRESS_PHRASES,
 )
 
@@ -149,7 +153,7 @@ class DialogManager:
             corrected = correct_address(state.address_raw or "", answer)
             if not corrected:
                 state.address_rejected = True
-                return self._retry(state, "Назовите, пожалуйста, правильный адрес полностью.")
+                return self._retry(state, FULL_ADDRESS)
             if corrected == state.address_raw and not state.address_rejected:
                 return self._retry(state, ADDRESS_CONFIRM_PHRASE.format(addr=corrected))
             state.address_raw = corrected
@@ -167,7 +171,7 @@ class DialogManager:
             flags=re.IGNORECASE,
         ).strip()
         if not correction or correction.lower() == "не так":
-            return self._retry(state, "Назовите, пожалуйста, правильный адрес.")
+            return self._retry(state, CORRECT_ADDRESS)
         state.address_raw = correction
         return self._retry(state, ADDRESS_CONFIRM_PHRASE.format(addr=correction))
 

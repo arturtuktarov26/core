@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -27,6 +27,14 @@ class Settings(BaseSettings):
     stt_nats_queue: str = "stt.workers"
 
     # TTS
+    tts_cache_enabled: bool = True
+    tts_cache_dir: Path = BASE_DIR / "data/cache/tts"
+    tts_cache_preload: bool = True
+    tts_mode: Literal["both", "http", "nats"] = "both"
+    tts_http_host: str = "127.0.0.1"
+    tts_http_port: int = Field(default=8080, ge=1, le=65535)
+    tts_http_timeout: float = Field(default=60, gt=0)
+    tts_http_max_requests: int = Field(default=8, ge=1)
     tts_nats_listen: str = "tts.text"
     tts_nats_publish: str = "audio.out"
     tts_nats_queue: str = "tts.workers"
