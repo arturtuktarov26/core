@@ -70,10 +70,8 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
         pending = asyncio.create_task(self.request({"text": text}))
         try:
             self.assertTrue(await asyncio.to_thread(entered.wait, 2))
-            for name in ("ticket_status", "registration"):
+            for name in ("call1", "call2"):
                 data = dict(call_id=name, text=name, playback_id="p")
-                if name == "ticket_status":
-                    data["scenario"] = name
                 await self.service.handle_text_message(SimpleNamespace(data=json.dumps(data).encode()))
         finally:
             release.set()
@@ -82,7 +80,7 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
         parts = list(chunks(text))
         self.assertGreater(len(parts), 1)
         self.assertEqual([call.args[0] for call in self.model.synthesize.call_args_list],
-                         [parts[0], "registration", "ticket_status", *parts[1:]])
+                         [parts[0], "call1", "call2", *parts[1:]])
         with wave.open(io.BytesIO(body)) as wav:
             self.assertEqual(wav.getnframes(), len(parts))
         self.assertEqual(self.publish.await_count, 2)

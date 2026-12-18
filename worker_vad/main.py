@@ -69,7 +69,7 @@ class VADService(BaseMicroservice):
                     )
                 else:
                     try:
-                        options, _ = CallAudioOptions.from_start(control.extra)
+                        options = CallAudioOptions.model_validate(control.extra)
                     except ValueError:
                         if msg.reply:
                             await self.nats_client.publish(

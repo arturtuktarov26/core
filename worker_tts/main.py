@@ -17,7 +17,6 @@ from worker_tts.tts import TTSModule
 
 class Priority(IntEnum):
     CALL = 0
-    NOTIFICATION = 1
     HTTP = 2
     PRELOAD = 3
 
@@ -62,7 +61,7 @@ class TTSService(BaseMicroservice):
         except ValueError:
             logger.warning("Некорректный запрос TTS в NATS")
             return
-        priority = Priority.NOTIFICATION if request.scenario == "ticket_status" else Priority.CALL
+        priority = Priority.CALL
         meta = AudioMetadata(call_id=request.call_id, playback_id=request.playback_id)
         job = Job(request.text, self.tts_module.sample_rate, meta=meta)
         if self.cache is not None and request.text in self.cache.memory:

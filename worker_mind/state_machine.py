@@ -4,9 +4,7 @@ from typing import Optional
 
 from pydantic import BaseModel, Field
 
-from shared.schemas import DialogStep, DialogueMessage, DialogueOutcome, EdsDialogueFinished, TicketCard
-from worker_mind.scenarios.base import DialogResult
-from worker_mind.scenarios.ticket_status import TicketStatus
+from shared.schemas import DialogStep, DialogueMessage, DialogueOutcome, EdsDialogueFinished
 from shared.settings import settings
 from worker_mind.address_parser import confirms_address, correct_address
 from shared.phrases import (
@@ -31,9 +29,13 @@ from worker_mind.consts import (
 )
 
 
+class DialogResult(BaseModel):
+    reply_text: str | None = None
+    outcome: DialogueOutcome | None = None
+
+
 class CallState(BaseModel):
     call_id: str
-    notification: TicketStatus | None = None
     step: DialogStep = DialogStep.WHAT_HAPPENED
     started_at: float = Field(default_factory=time.time)
     last_active: float = Field(default_factory=time.time)
@@ -92,19 +94,13 @@ class DialogManager:
             return self._reply(state, TRANSFER_TO_OPERATOR_PHRASE, outcome=outcome)
         return self._reply(state, text)
 
-    def process_start(self, call_id: str, card: TicketCard | None = None) -> DialogResult:
+    def process_start(self, call_id: str) -> DialogResult:
         state = CallState(call_id=call_id)
         self.states[call_id] = state
-        if card is not None:
-            state.step = DialogStep.REPEAT_STATUS
-            state.notification = TicketStatus(card=card)
-            return state.notification.announce()
         return self._reply(state, GREETING_PHRASE)
 
     def process_silence(self, call_id: str) -> DialogResult:
         state = self.states[call_id]
-        if state.notification:
-            return state.notification.respond("")
         prompt = SILENCE_REPLY_MAP[state.step]
         if state.step == DialogStep.ADDRESS and state.address_landmark_requested:
             prompt = ADDRESS_LANDMARK_PHRASE
@@ -120,8 +116,6 @@ class DialogManager:
         if words & (OPERATOR_WORDS | CRITICAL_WORDS):
             return self._reply(state, TRANSFER_TO_OPERATOR_PHRASE, outcome=DialogueOutcome.TRANSFERRED)
 
-        if state.notification:
-            return state.notification.respond(answer)
         return self.handlers[state.step](state, answer, words)
 
     def _confirmed(self, words) -> bool:

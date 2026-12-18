@@ -6,7 +6,7 @@ import json
 from uuid import uuid4
 
 
-async def run(barge_in: bool, card: dict | None = None) -> bool:
+async def run(barge_in: bool) -> bool:
     import nats
     import numpy as np
     import sounddevice as sd
@@ -17,7 +17,6 @@ async def run(barge_in: bool, card: dict | None = None) -> bool:
         ControlAction,
         ControlMessage,
         IncidentAnalysisRequest,
-        NotificationResult,
         STTResult,
     )
     from shared.settings import settings
@@ -29,9 +28,6 @@ async def run(barge_in: bool, card: dict | None = None) -> bool:
     controls = settings.calls_nats_control
     options = {"playback_events": True, "barge_in": barge_in}
     result_subject = settings.eds_dialogue_subject
-    if card is not None:
-        options.update(scenario="ticket_status", payload=card)
-        result_subject = settings.notification_result_subject
     playing_id = None
     stopped_ids = set()
     first_prompt = asyncio.Event()
@@ -102,17 +98,10 @@ async def run(barge_in: bool, card: dict | None = None) -> bool:
 
     async def on_result(msg):
         nonlocal successful
-        if card is not None:
-            result = NotificationResult.model_validate_json(msg.data)
-            if result.call_id != call_id:
-                return
-            print(f"Результат уведомления: {result.outcome}", flush=True)
-            successful = result.outcome == "played"
-        else:
-            dialogue = IncidentAnalysisRequest.model_validate_json(msg.data)
-            if dialogue.call_id != call_id:
-                return
-            successful = True
+        dialogue = IncidentAnalysisRequest.model_validate_json(msg.data)
+        if dialogue.call_id != call_id:
+            return
+        successful = True
         result_received.set()
 
     try:
@@ -141,8 +130,6 @@ async def run(barge_in: bool, card: dict | None = None) -> bool:
                     "VAD не подтвердил звонок. Проверьте запуск голосовых сервисов."
                 ) from error
             response = json.loads(reply.data)
-            if response.get("error") == "invalid_payload":
-                raise RuntimeError("Проверьте номер заявки и текст статуса.")
             if response.get("status") != "ok" or not response.get("audio_topic"):
                 raise RuntimeError("VAD не сообщил канал для входящего аудио.")
             audio_input = response["audio_topic"]
@@ -199,20 +186,9 @@ async def run(barge_in: bool, card: dict | None = None) -> bool:
 def main():
     parser = argparse.ArgumentParser(description="Тестовый звонок с микрофона через NATS")
     parser.add_argument("--barge-in", action="store_true", help="перебивать бота, используя наушники")
-    parser.add_argument("--scenario", choices=["registration", "ticket_status"], default="registration")
-    parser.add_argument("--ticket-number")
-    parser.add_argument("--status")
     args = parser.parse_args()
-    card = None
-    if args.scenario == "ticket_status":
-        card = {
-            "ticket_number": args.ticket_number if args.ticket_number is not None else "001234",
-            "status": args.status if args.status is not None else "В работе",
-        }
-    elif args.ticket_number is not None or args.status is not None:
-        parser.error("Укажите --scenario ticket_status для передачи карточки")
     try:
-        if not asyncio.run(run(args.barge_in, card)):
+        if not asyncio.run(run(args.barge_in)):
             raise SystemExit(1)
     except KeyboardInterrupt:
         pass

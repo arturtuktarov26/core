@@ -20,8 +20,6 @@ SILENCE_REPLY_MAP = {
 
 CORRECT_ADDRESS = "Назовите, пожалуйста, правильный адрес."
 FULL_ADDRESS = "Назовите, пожалуйста, правильный адрес полностью."
-GOODBYE = "Спасибо. До свидания!"
-REPEAT_CLARIFICATION = "Повторить номер и статус заявки? Скажите да или нет."
 
 # Only complete, caller-independent utterances. Keep the greeting first for warmup.
 CACHEABLE_PHRASES = (
@@ -35,6 +33,4 @@ CACHEABLE_PHRASES = (
     FULL_ADDRESS,
     SILENCE_REPLY_MAP[DialogStep.WHAT_HAPPENED],
     SILENCE_REPLY_MAP[DialogStep.CONFIRM_ADDRESS],
-    GOODBYE,
-    REPEAT_CLARIFICATION,
 )

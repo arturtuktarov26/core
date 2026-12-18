@@ -65,7 +65,6 @@ class Settings(BaseSettings):
     mind_playback_finish_timeout: float = Field(default=30.0, gt=0)
     eds_dialogue_db: Path = BASE_DIR / "data/dialogues/eds.sqlite3"
     eds_dialogue_subject: str = "dialogue.new"
-    notification_result_subject: str = "notification.result"
     eds_dialogue_stream: str = "EDS_DIALOGUES"
     vad_nats_publish: str = "stt.audio"
     vad_nats_queue: str = "vad.workers"

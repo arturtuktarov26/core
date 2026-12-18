@@ -2,8 +2,8 @@ services:
   nats:
     image: nats:latest
     ports:
-      - "4222:4222" # Client port
-      - "8222:8222" # Web UI port
+      - "127.0.0.1:4222:4222" # Client port
+      - "127.0.0.1:8222:8222" # Web UI port
     command: ["-js", "-sd", "/data", "-m", "8222"]
     volumes:
       - nats-data:/data # Enable JetStream and Web UI
